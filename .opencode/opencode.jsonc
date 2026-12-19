@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // ruff is the formatter of record via `just fmt`; the built-in Python
+  // formatter would fight it, so it stays disabled here.
+  "formatter": {
+    "ruff": {
+      "disabled": true,
+    },
+  },
+}

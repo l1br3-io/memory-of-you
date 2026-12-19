@@ -1,0 +1,27 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Local data — never commit a person's memory
+data/
+*.relate
+uploads/
+*.export.txt
+
+# Node (web UI)
+web/node_modules/
+web/dist/
+
+# Spec & task artifacts: local working state, gitignored and never committed
+SPEC.md
+SPEC-*.md
+tasks/
+
+# Editor
+.idea/
+.vscode/

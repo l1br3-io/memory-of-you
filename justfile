@@ -1,0 +1,76 @@
+# Recipes are silent on success and announce only on failure. `set quiet`
+# stops just from echoing each recipe line; a failing recipe still prints
+# just's `error: Recipe ... failed` line plus the underlying tool's stderr.
+set quiet
+
+# Run a command via the shell, printing its combined output only when it
+# fails. Agent-facing gates route through this so a green run costs zero
+# output tokens while a red one replays the full log with its exit code.
+[private]
+quietly command:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ "${V:-0}" != "0" ]; then
+        exec bash -c '{{command}}'
+    fi
+    out="$(mktemp)"
+    set +e
+    bash -c '{{command}}' >"$out" 2>&1
+    status=$?
+    set -e
+    if [ "$status" -ne 0 ]; then
+        cat "$out"
+        rm -f "$out"
+        exit "$status"
+    fi
+    rm -f "$out"
+
+# Default recipe: list what is available.
+default:
+    just --list
+
+# The full gate: format check, lint, tests. Run once per module at its
+# checkpoint, and once before a change outside any module counts as done.
+check:
+    just quietly "uv run ruff format --check src tests"
+    just quietly "uv run ruff check src tests"
+    just quietly "uv run pytest -q"
+
+# The tests of what a task touched, and nothing wider. `just test
+# src/memory_of_you/connectors/whatsapp.py` filters pytest to that module
+# (the path's last segments become the node id filter); a plain word goes to
+# pytest as a substring filter; no argument runs the whole suite.
+test *args='':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    filter=""
+    for a in {{args}}; do
+        case "$a" in
+            *.py)
+                # tests/test_whatsapp.py -> tests/test_whatsapp.py (run as node id)
+                # src/memory_of_you/... -> --filter substring on module path
+                if [[ "$a" == tests/* ]]; then filter="$a"; else
+                    mod=$(printf '%s' "$a" | sed -e 's#^src/##' -e 's#\.py$##' -e 's#/#.#g')
+                    filter="--filter $mod"
+                fi ;;
+            *) filter="$a" ;;
+        esac
+    done
+    exec uv run pytest -q $filter
+
+# Lint only (ruff check), no tests.
+lint *args='':
+    just quietly "uv run ruff check src tests {{args}}"
+
+# Format what changed: `just fmt <path>` on each file the task touched.
+# With no path, ruff formats all source (the module's closing run).
+fmt *args='':
+    just quietly "uv run ruff format {{args}} src tests"
+
+# Sync dependencies into .venv (uv).
+sync:
+    just quietly "uv sync"
+
+# Serve the app locally (requires Ollama running for full behavior).
+serve host='127.0.0.1' port='8000':
+    uv run uvicorn memory_of_you.api.app:app --host {{host}} --port {{port}}
