@@ -8,14 +8,18 @@ from memory_of_you.ingest.episodes import (
     parse_body,
     plan_chat,
 )
+from memory_of_you.ingest.journal import IngestError, Journal, open_journal
 from memory_of_you.ingest.settings import IngestSettings
 
 __all__ = [
     "CitedLine",
     "EpisodeHeader",
     "EpisodePlan",
+    "IngestError",
     "IngestSettings",
+    "Journal",
     "ParsedEpisode",
+    "open_journal",
     "parse_body",
     "plan_chat",
 ]
