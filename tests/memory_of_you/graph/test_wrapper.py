@@ -6,14 +6,18 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from graphiti_core.edges import EntityEdge
 from graphiti_core.graphiti import AddEpisodeResults
 from graphiti_core.nodes import EpisodeType, EpisodicNode
+from graphiti_core.search.search_config import SearchResults
 
 from memory_of_you.graph import (
     EpisodeInput,
     EpisodeRecord,
+    Fact,
     GraphError,
     GraphSettings,
+    Retrieved,
     open_graph,
 )
 from memory_of_you.graph.wrapper import EmbeddedGraph
@@ -53,7 +57,11 @@ class FakeGraphiti:
             self.calls.append(Call(name, args, kwargs))
             if name in self.failures:
                 raise self.failures[name]
-            return self.answers.get(name)
+            answer = self.answers.get(name)
+            if isinstance(answer, list):
+                # A script: each call takes the next answer.
+                return answer.pop(0)
+            return answer
 
         return method
 
@@ -197,3 +205,167 @@ def test_through_a_real_ollama_an_episode_is_stored_and_read_back(
 
     assert record.uuid == EPISODE.uuid
     assert record.content == EPISODE.body
+
+
+def node(uuid: str) -> EpisodicNode:
+    return EpisodicNode(
+        uuid=uuid,
+        name=f"episode {uuid}",
+        group_id="telegram",
+        source=EpisodeType.message,
+        content=f"body of {uuid}",
+        source_description="a test",
+        valid_at=SAVED_AT,
+    )
+
+
+def edge(
+    uuid: str, episodes: list[str], invalid_at: datetime | None = None
+) -> EntityEdge:
+    return EntityEdge(
+        uuid=uuid,
+        group_id="telegram",
+        source_node_uuid="source",
+        target_node_uuid="target",
+        name="relates to",
+        fact=f"fact of {uuid}",
+        episodes=episodes,
+        created_at=SAVED_AT,
+        valid_at=SAVED_AT,
+        invalid_at=invalid_at,
+    )
+
+
+def test_a_blank_query_returns_nothing_and_touches_nothing(graph):
+    wrapped, fake = graph
+
+    assert asyncio.run(wrapped.search("   ")) == Retrieved((), ())
+    assert asyncio.run(wrapped.search("")) == Retrieved((), ())
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize(
+    ("route", "nothing"), [("search_episodes", []), ("search_facts", ())]
+)
+def test_each_route_returns_nothing_for_a_blank_query(graph, route, nothing):
+    wrapped, fake = graph
+
+    assert asyncio.run(getattr(wrapped, route)("\n\t")) == nothing
+    assert fake.calls == []
+
+
+def built(tmp_path, **overrides) -> tuple[EmbeddedGraph, FakeGraphiti]:
+    settings = GraphSettings(data_dir=tmp_path, ollama_url=NO_OLLAMA, **overrides)
+    fake = FakeGraphiti()
+    return EmbeddedGraph(fake, FakeDriver(), settings), fake
+
+
+def test_search_episodes_runs_the_episode_scope_with_the_episode_limit(tmp_path):
+    wrapped, fake = built(tmp_path, episode_limit=7)
+    fake.answers["search"] = SearchResults(episodes=[node("a"), node("b")])
+
+    found = asyncio.run(wrapped.search_episodes("apples"))
+
+    assert found == [
+        EpisodeRecord("a", "episode a", "body of a", SAVED_AT),
+        EpisodeRecord("b", "episode b", "body of b", SAVED_AT),
+    ]
+    assert fake.calls == [
+        Call(
+            "search",
+            ("apples",),
+            {"group_ids": ["telegram"], "scope": "episodes", "limit": 7},
+        )
+    ]
+
+
+def test_search_facts_runs_the_edge_scope_with_the_fact_limit_and_the_default_methods(
+    tmp_path,
+):
+    wrapped, fake = built(tmp_path, fact_limit=4)
+    invalidated = datetime(2022, 3, 4, tzinfo=UTC)
+    fake.answers["search"] = SearchResults(
+        edges=[edge("f1", ["a", "b"]), edge("f2", [], invalid_at=invalidated)]
+    )
+
+    facts = asyncio.run(wrapped.search_facts("dinner"))
+
+    assert facts == (
+        Fact("fact of f1", SAVED_AT, None, ("a", "b")),
+        Fact("fact of f2", SAVED_AT, invalidated, ()),
+    )
+    # No methods and no reranker are named: Graphiti's defaults are the point.
+    assert fake.calls == [
+        Call(
+            "search",
+            ("dinner",),
+            {"group_ids": ["telegram"], "scope": "edges", "limit": 4},
+        )
+    ]
+
+
+def test_search_puts_direct_hits_first_then_the_episodes_behind_each_fact(graph):
+    wrapped, fake = graph
+    fake.answers["search"] = [
+        SearchResults(episodes=[node("direct"), node("other")]),
+        SearchResults(
+            edges=[edge("f1", ["behind-1", "direct"]), edge("f2", ["behind-2"])]
+        ),
+    ]
+
+    found = asyncio.run(wrapped.search("apples"))
+
+    assert found == Retrieved(
+        ("direct", "other", "behind-1", "behind-2"),
+        (
+            Fact("fact of f1", SAVED_AT, None, ("behind-1", "direct")),
+            Fact("fact of f2", SAVED_AT, None, ("behind-2",)),
+        ),
+    )
+    assert [call.kwargs["scope"] for call in fake.calls] == ["episodes", "edges"]
+
+
+def test_search_keeps_at_most_the_episode_limit(tmp_path):
+    wrapped, fake = built(tmp_path, episode_limit=3)
+    fake.answers["search"] = [
+        SearchResults(episodes=[node("a"), node("b")]),
+        SearchResults(edges=[edge("f1", ["a", "c", "d"])]),
+    ]
+
+    found = asyncio.run(wrapped.search("apples"))
+
+    assert found.episode_ids == ("a", "b", "c")
+
+
+@pytest.mark.parametrize("route", ["search", "search_episodes", "search_facts"])
+def test_a_failing_search_becomes_a_graph_error_with_the_class_name_only(graph, route):
+    wrapped, fake = graph
+    fake.failures["search"] = LookupError(f"search broke: {MARKER}")
+
+    with pytest.raises(GraphError) as caught:
+        asyncio.run(getattr(wrapped, route)("apples"))
+
+    error = caught.value
+    assert error.code == "GRAPH_SEARCH_FAILED"
+    assert error.cause == "LookupError"
+    assert error.message == "Searching the graph failed (LookupError)."
+    assert MARKER not in error.message
+    assert MARKER not in error.hint
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+def test_through_a_real_ollama_a_search_for_facts_returns_a_fact(
+    needs_ollama, tmp_path
+):
+    settings = GraphSettings(data_dir=tmp_path, ollama_url=needs_ollama.ollama_url)
+
+    async def scenario():
+        async with open_graph(settings) as graph:
+            await graph.add_episode(EPISODE)
+            return await graph.search_facts("What was said about pasta?")
+
+    facts = asyncio.run(scenario())
+
+    assert facts
+    assert all(fact.fact for fact in facts)

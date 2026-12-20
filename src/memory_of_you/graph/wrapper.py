@@ -43,6 +43,20 @@ class EpisodeRecord:
     valid_at: datetime  # timezone-aware UTC
 
 
+@dataclass(frozen=True, slots=True)
+class Fact:
+    fact: str
+    valid_at: datetime | None
+    invalid_at: datetime | None
+    episode_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class Retrieved:
+    episode_ids: tuple[str, ...]  # ranked, no duplicates, at most episode_limit
+    facts: tuple[Fact, ...]  # ranked, at most fact_limit
+
+
 class GraphError(MoyError):
     """A call into the graph failed. `cause` names the exception's class, never its text."""
 
@@ -57,6 +71,10 @@ class Graph(Protocol):
     async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]: ...
 
     async def search_episodes(self, query: str) -> list[EpisodeRecord]: ...
+
+    async def search_facts(self, query: str) -> tuple[Fact, ...]: ...
+
+    async def search(self, query: str) -> Retrieved: ...
 
     async def health(self) -> GraphHealth: ...
 
@@ -74,6 +92,7 @@ class EmbeddedGraph:
         self._storage_form = _storage_form(settings.graph_file)
         self._group_id = settings.group_id
         self._episode_limit = settings.episode_limit
+        self._fact_limit = settings.fact_limit
 
     async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord:
         """Store an episode as ingest computed it, and return what Graphiti kept of it."""
@@ -101,13 +120,43 @@ class EmbeddedGraph:
 
     async def search_episodes(self, query: str) -> list[EpisodeRecord]:
         """Find episodes by the words of their content, the best first, at most `episode_limit`."""
-        results = await self._graphiti.search(
-            query,
-            group_ids=[self._group_id],
-            scope="episodes",
-            limit=self._episode_limit,
-        )
+        if _is_blank(query):
+            return []
+        results = await self._search(query, "episodes", self._episode_limit)
         return [_record(node) for node in results.episodes]
+
+    async def search_facts(self, query: str) -> tuple[Fact, ...]:
+        """Find facts by their meaning, the best first, at most `fact_limit`.
+
+        The meaning comes from an embedding of the query, so this needs Ollama.
+        """
+        if _is_blank(query):
+            return ()
+        results = await self._search(query, "edges", self._fact_limit)
+        return tuple(
+            Fact(edge.fact, edge.valid_at, edge.invalid_at, tuple(edge.episodes))
+            for edge in results.edges
+        )
+
+    async def search(self, query: str) -> Retrieved:
+        """Find episodes by keyword, then the episodes behind the facts found by meaning."""
+        episodes = await self.search_episodes(query)
+        facts = await self.search_facts(query)
+        ranked: dict[str, None] = {record.uuid: None for record in episodes}
+        for fact in facts:
+            for uuid in fact.episode_ids:
+                ranked.setdefault(uuid, None)
+        return Retrieved(tuple(ranked)[: self._episode_limit], tuple(facts))
+
+    async def _search(self, query: str, scope: str, limit: int):
+        """Run one scope of Graphiti's search with its default methods."""
+        return await _attempt(
+            self._graphiti.search(
+                query, group_ids=[self._group_id], scope=scope, limit=limit
+            ),
+            "GRAPH_SEARCH_FAILED",
+            "Searching the graph",
+        )
 
     async def health(self) -> GraphHealth:
         """Report whether the database answers now, and the form it is stored in."""
@@ -141,6 +190,10 @@ def _failure(code: str, operation: str, error: Exception, hint: str = "") -> Gra
         type(error).__name__,
         hint,
     )
+
+
+def _is_blank(query: str) -> bool:
+    return not query.strip()
 
 
 def _record(node: EpisodicNode) -> EpisodeRecord:
