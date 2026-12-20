@@ -1,11 +1,14 @@
-"""The episode: what a citation resolves against. Its body is rendered and parsed here."""
+"""The episode: what a citation resolves against. Its body is rendered and parsed here, and a chat is planned into episodes."""
 
+import hashlib
 import re
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from memory_of_you.telegram_export.model import Message
+from memory_of_you.ingest.settings import IngestSettings
+from memory_of_you.telegram_export.model import Chat, Message
 
 HEADER_PREFIX = "# Telegram chat "
 UNNAMED = "(unnamed)"
@@ -13,8 +16,12 @@ OWN_LABEL = "me"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 MALFORMED_BODY = "Malformed episode body"
 
+# Chosen once, on 2026-12-20: every episode's uuid hangs on it.
+EPISODE_NAMESPACE = uuid.UUID("2861780e-936f-4bc1-a854-fdbd134f0786")
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
 _LINE_START = re.compile(
-    r"\[c=(-?[0-9]+) m=(-?[0-9]+) t=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) from="
+    r"\[c=(-?[0-9]+) m=(-?[0-9]+)(?: t=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z))? from="
 )
 
 
@@ -29,7 +36,7 @@ class EpisodeHeader:
 class CitedLine:
     chat_id: int
     message_id: int
-    at: datetime  # timezone-aware UTC
+    at: datetime | None  # timezone-aware UTC; None for a message without a time
     sender: str  # the label, unescaped
     text: str
 
@@ -38,6 +45,21 @@ class CitedLine:
 class ParsedEpisode:
     header: EpisodeHeader
     lines: tuple[CitedLine, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodePlan:
+    uuid: str  # uuid5 of the name
+    name: str  # telegram:<chat_id>#<start>:<first>-<last>
+    chat_id: int
+    start_ordinal: int  # position of the first message in the chat's sorted stream
+    first_id: int
+    last_id: int
+    message_count: int
+    body: str
+    body_hash: str  # sha256 of the body
+    reference_time: datetime  # timezone-aware UTC
+    source_description: str  # "Telegram chat <chat_id>"
 
 
 def render_body(header: EpisodeHeader, messages: Sequence[Message]) -> str:
@@ -55,15 +77,95 @@ def parse_body(body: str) -> ParsedEpisode:
     )
 
 
+def plan_chat(
+    chat: Chat, messages: Sequence[Message], settings: IngestSettings
+) -> list[EpisodePlan]:
+    """A chat's messages, in order, cut into episodes inside the limits; each message whole, in exactly one episode."""
+    header = EpisodeHeader(chat.id, chat.name, chat.kind.value)
+    header_line = _header(header)
+    plans: list[EpisodePlan] = []
+    episode: list[Message] = []
+    length = len(header_line)
+    planned = 0
+    for message in messages:
+        line = _line(message)
+        if episode and _closes(episode, length, line, message, settings):
+            plans.append(_plan(header, episode, planned))
+            planned += len(episode)
+            episode = []
+            length = len(header_line)
+        episode.append(message)
+        length += len(line) + 1
+    if episode:
+        plans.append(_plan(header, episode, planned))
+    return plans
+
+
+def _closes(
+    episode: Sequence[Message],
+    length: int,
+    line: str,
+    message: Message,
+    settings: IngestSettings,
+) -> bool:
+    """Whether the episode in progress ends before `message`: a limit would be exceeded, or the gap since its last message is."""
+    if len(episode) >= settings.episode_max_messages:
+        return True
+    if length + len(line) + 1 > settings.episode_max_chars:
+        return True
+    previous = episode[-1]
+    if previous.at is None or message.at is None:
+        return False
+    return message.at - previous.at > timedelta(hours=settings.episode_max_gap_hours)
+
+
+def _plan(
+    header: EpisodeHeader, messages: list[Message], start_ordinal: int
+) -> EpisodePlan:
+    body = render_body(header, messages)
+    name = (
+        f"telegram:{header.chat_id}#{start_ordinal}:{messages[0].id}-{messages[-1].id}"
+    )
+    return EpisodePlan(
+        uuid=str(uuid.uuid5(EPISODE_NAMESPACE, name)),
+        name=name,
+        chat_id=header.chat_id,
+        start_ordinal=start_ordinal,
+        first_id=messages[0].id,
+        last_id=messages[-1].id,
+        message_count=len(messages),
+        body=body,
+        body_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+        reference_time=_reference_time(messages),
+        source_description=f"Telegram chat {header.chat_id}",
+    )
+
+
+def _reference_time(messages: Sequence[Message]) -> datetime:
+    """The first timed message's time, in UTC; the Unix epoch when none has one."""
+    for message in messages:
+        if message.at is not None:
+            return message.at.astimezone(UTC)
+    return EPOCH
+
+
+def _one_line(text: str) -> str:
+    """`text` with every line break (`\\r\\n`, `\\n`, `\\r`) replaced by one space."""
+    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
 def _header(header: EpisodeHeader) -> str:
     name = UNNAMED if header.chat_name is None else header.chat_name
-    return f"{HEADER_PREFIX}{header.chat_id}: {name} ({header.kind})"
+    return f"{HEADER_PREFIX}{header.chat_id}: {_one_line(name)} ({header.kind})"
 
 
 def _line(message: Message) -> str:
-    stamp = message.at.astimezone(UTC).strftime(TIME_FORMAT)
-    text = message.text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return f"[c={message.chat_id} m={message.id} t={stamp} from={_escape(_label(message))}] {text}"
+    time = (
+        ""
+        if message.at is None
+        else f" t={message.at.astimezone(UTC).strftime(TIME_FORMAT)}"
+    )
+    return f"[c={message.chat_id} m={message.id}{time} from={_escape(_label(message))}] {_one_line(message.text)}"
 
 
 def _label(message: Message) -> str:
@@ -107,9 +209,8 @@ def _parsed_line(line: str) -> CitedLine:
     sender, end = _parsed_label(line, match.end())
     if end < len(line) and line[end] != " ":
         raise ValueError(MALFORMED_BODY)
-    return CitedLine(
-        int(match[1]), int(match[2]), _parsed_stamp(match[3]), sender, line[end + 1 :]
-    )
+    at = None if match[3] is None else _parsed_stamp(match[3])
+    return CitedLine(int(match[1]), int(match[2]), at, sender, line[end + 1 :])
 
 
 def _parsed_stamp(stamp: str) -> datetime:
