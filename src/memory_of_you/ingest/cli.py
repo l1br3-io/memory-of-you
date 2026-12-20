@@ -10,7 +10,14 @@ from pydantic import ValidationError
 
 from memory_of_you.errors import MoyError
 from memory_of_you.graph import open_graph
-from memory_of_you.ingest import IngestReport, IngestSettings, run_ingest
+from memory_of_you.guard import prepare_process
+from memory_of_you.ingest import (
+    IngestError,
+    IngestReport,
+    IngestSettings,
+    run_ingest,
+)
+from memory_of_you.ollama import check_ollama
 from memory_of_you.telegram_export import ExportError
 
 RECONCILED = 0
@@ -33,6 +40,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if arguments.dry_run:
             report = asyncio.run(run_ingest(arguments.folder, settings, dry_run=True))
         else:
+            _pre_flight(settings)
             report = asyncio.run(
                 _real_run(arguments.folder, settings, arguments.retry_failed)
             )
@@ -40,6 +48,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _refuse(error.message, error.hint)
     print(_report(report))
     return RECONCILED if report.was_dry_run or report.is_reconciled else FAILED_EPISODES
+
+
+def _pre_flight(settings: IngestSettings) -> None:
+    """Ready the process, then make sure Ollama answers and has both models, before a real run opens anything.
+
+    An Ollama that does not answer, or a model it lacks, stops the run here and is named, so the owner knows what to start or to pull.
+    """
+    prepare_process(settings)
+    status = check_ollama(settings, (settings.llm_model, settings.embedding_model))
+    if not status.is_reachable:
+        raise IngestError(
+            "OLLAMA_UNREACHABLE",
+            f"Ollama does not answer at {settings.ollama_url}",
+            "Start Ollama, or point MOY_OLLAMA_URL at the computer it runs on",
+        )
+    if status.missing_models:
+        names = ", ".join(status.missing_models)
+        pulls = "; ".join(f"ollama pull {name}" for name in status.missing_models)
+        raise IngestError("OLLAMA_MODEL_MISSING", f"Ollama is missing {names}", pulls)
 
 
 def _refuse(message: str, hint: str) -> int:

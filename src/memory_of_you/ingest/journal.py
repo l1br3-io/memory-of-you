@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS episodes (
 
 
 class IngestError(MoyError):
-    """An error of an ingest run: `EXPORT_CHANGED`, `PLAN_UNRECONCILED` or `JOURNAL_UNAVAILABLE`."""
+    """An error of an ingest run: `EXPORT_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
 
 
 def export_fingerprint(export_dir: Path, export: Export) -> str:

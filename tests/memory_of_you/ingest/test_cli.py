@@ -9,6 +9,7 @@ import pytest
 from memory_of_you.graph import GraphError
 from memory_of_you.ingest import IngestSettings, open_journal
 from memory_of_you.ingest.cli import main
+from memory_of_you.ollama import OllamaStatus
 from tests.memory_of_you.fakes.graph import FakeGraph
 from tests.memory_of_you.ingest.test_runner import (
     one_chat,
@@ -18,6 +19,48 @@ from tests.memory_of_you.ingest.test_runner import (
     write_export,
 )
 
+BOTH_MODELS = ("deepseek-r1:7b", "nomic-embed-text")
+CHECKED = ("check", BOTH_MODELS)
+
+
+class PreFlight:
+    """Stands in for the three steps of a real run's pre-flight: the process preparation, the Ollama check and the graph opener. `calls` notes each one as it comes."""
+
+    def __init__(self) -> None:
+        self.calls: list[object] = []
+        self.reachable = True
+        self.missing: tuple[str, ...] = ()
+        self.open_error: BaseException | None = None
+        self.graph = FakeGraph()
+
+    def prepare(self, settings) -> None:
+        self.calls.append("prepare")
+
+    def check(self, settings, models=()) -> OllamaStatus:
+        """Answer as `check_ollama` would: an Ollama that does not answer lacks every model asked for."""
+        self.calls.append(("check", tuple(models)))
+        if not self.reachable:
+            return OllamaStatus(False, None, frozenset(), tuple(models))
+        installed = frozenset(models) - frozenset(self.missing)
+        return OllamaStatus(True, "0.0.0", installed, self.missing)
+
+    @asynccontextmanager
+    async def open(self, settings) -> AsyncIterator[FakeGraph]:
+        if self.open_error is not None:
+            raise self.open_error
+        self.calls.append("open")
+        yield self.graph
+
+
+@pytest.fixture
+def pre_flight(monkeypatch) -> PreFlight:
+    """Every step of a real run's pre-flight stands in for the real one, inside the command line's own names."""
+    flight = PreFlight()
+    monkeypatch.setattr("memory_of_you.ingest.cli.prepare_process", flight.prepare)
+    monkeypatch.setattr("memory_of_you.ingest.cli.check_ollama", flight.check)
+    monkeypatch.setattr("memory_of_you.ingest.cli.open_graph", flight.open)
+    return flight
+
 
 @pytest.fixture(autouse=True)
 def data_dir_under_tmp_path(tmp_path, monkeypatch):
@@ -26,28 +69,6 @@ def data_dir_under_tmp_path(tmp_path, monkeypatch):
         if name.startswith("MOY_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
-
-
-def opened_with(graph: FakeGraph):
-    """A stand-in for `open_graph` that hands out `graph` and opens nothing."""
-
-    @asynccontextmanager
-    async def open(settings) -> AsyncIterator[FakeGraph]:
-        yield graph
-
-    return open
-
-
-def refusing_with(error: BaseException):
-    """A stand-in for `open_graph` that fails on entry with `error`, as a graph that cannot be opened does."""
-
-    @asynccontextmanager
-    async def open(settings) -> AsyncIterator[FakeGraph]:
-        raise error
-        # Never reached: it makes this an async generator.
-        yield None
-
-    return open
 
 
 # ---- A dry run ----
@@ -68,12 +89,21 @@ def test_a_dry_run_prints_ids_and_counts_and_exits_0(tmp_path, capsys):
     assert not (tmp_path / "data").exists()
 
 
+def test_a_dry_run_prepares_nothing_checks_no_ollama_and_opens_no_graph(
+    tmp_path, capsys, pre_flight
+):
+    export_dir = write_export(tmp_path, two_chats())
+
+    assert main([str(export_dir), "--dry-run"]) == 0
+
+    assert pre_flight.calls == []
+
+
 # ---- A real run ----
 
 
-def test_a_reconciled_run_prints_its_counts_and_exits_0(tmp_path, capsys, monkeypatch):
+def test_a_reconciled_run_prints_its_counts_and_exits_0(tmp_path, capsys, pre_flight):
     export_dir = write_export(tmp_path, two_chats())
-    monkeypatch.setattr("memory_of_you.ingest.cli.open_graph", opened_with(FakeGraph()))
 
     code = main([str(export_dir)])
 
@@ -86,13 +116,21 @@ def test_a_reconciled_run_prints_its_counts_and_exits_0(tmp_path, capsys, monkey
     )
 
 
+def test_a_real_run_prepares_the_process_checks_ollama_then_opens_the_graph(
+    tmp_path, capsys, pre_flight
+):
+    export_dir = write_export(tmp_path, two_chats())
+
+    assert main([str(export_dir)]) == 0
+
+    assert pre_flight.calls == ["prepare", CHECKED, "open"]
+
+
 def test_a_run_that_finishes_with_a_failed_episode_exits_1(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, pre_flight
 ):
     export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
-    graph = FakeGraph()
-    graph.failing.add(planned_episodes(export_dir, IngestSettings())[6].uuid)
-    monkeypatch.setattr("memory_of_you.ingest.cli.open_graph", opened_with(graph))
+    pre_flight.graph.failing.add(planned_episodes(export_dir, IngestSettings())[6].uuid)
 
     code = main([str(export_dir)])
 
@@ -104,15 +142,13 @@ def test_a_run_that_finishes_with_a_failed_episode_exits_1(
 
 
 def test_retry_failed_sends_an_episode_that_is_out_of_attempts_again(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, pre_flight
 ):
     export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
-    graph = FakeGraph()
-    graph.failing.add(planned_episodes(export_dir, IngestSettings())[6].uuid)
-    monkeypatch.setattr("memory_of_you.ingest.cli.open_graph", opened_with(graph))
+    pre_flight.graph.failing.add(planned_episodes(export_dir, IngestSettings())[6].uuid)
     for _ in range(3):
         assert main([str(export_dir)]) == 1
-    graph.failing.clear()
+    pre_flight.graph.failing.clear()
 
     assert main([str(export_dir)]) == 1
     assert main([str(export_dir), "--retry-failed"]) == 0
@@ -137,7 +173,7 @@ def test_an_export_that_cannot_be_read_exits_2_and_says_why_on_stderr(tmp_path, 
     assert not (tmp_path / "data").exists()
 
 
-def test_a_journal_of_another_export_exits_2(tmp_path, capsys):
+def test_a_journal_of_another_export_exits_2(tmp_path, capsys, pre_flight):
     with open_journal(IngestSettings(), "another export"):
         pass
     export_dir = write_export(tmp_path, two_chats())
@@ -156,18 +192,13 @@ def test_a_journal_of_another_export_exits_2(tmp_path, capsys):
     ]
 
 
-def test_a_graph_that_cannot_be_opened_exits_2(tmp_path, capsys, monkeypatch):
+def test_a_graph_that_cannot_be_opened_exits_2(tmp_path, capsys, pre_flight):
     export_dir = write_export(tmp_path, two_chats())
-    monkeypatch.setattr(
-        "memory_of_you.ingest.cli.open_graph",
-        refusing_with(
-            GraphError(
-                "GRAPH_OPEN_FAILED",
-                "Opening the graph failed (OSError).",
-                "OSError",
-                "Check that this user can write where the graph lives, and that nothing else stands in its place.",
-            )
-        ),
+    pre_flight.open_error = GraphError(
+        "GRAPH_OPEN_FAILED",
+        "Opening the graph failed (OSError).",
+        "OSError",
+        "Check that this user can write where the graph lives, and that nothing else stands in its place.",
     )
 
     code = main([str(export_dir)])
@@ -180,6 +211,62 @@ def test_a_graph_that_cannot_be_opened_exits_2(tmp_path, capsys, monkeypatch):
         "Hint: Check that this user can write where the graph lives, and that nothing else stands in its place.\n"
     )
     assert not (tmp_path / "data" / "ingest.db").exists()
+
+
+def test_a_real_run_stops_with_2_when_ollama_does_not_answer(
+    tmp_path, capsys, pre_flight
+):
+    export_dir = write_export(tmp_path, two_chats())
+    pre_flight.reachable = False
+
+    code = main([str(export_dir)])
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "moy-ingest: Ollama does not answer at http://127.0.0.1:11434\n"
+        "Hint: Start Ollama, or point MOY_OLLAMA_URL at the computer it runs on\n"
+    )
+    assert pre_flight.calls == ["prepare", CHECKED]
+    assert pre_flight.graph.calls == []
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.mark.parametrize(
+    ("missing", "lines"),
+    [
+        (
+            ("nomic-embed-text",),
+            [
+                "moy-ingest: Ollama is missing nomic-embed-text",
+                "Hint: ollama pull nomic-embed-text",
+            ],
+        ),
+        (
+            BOTH_MODELS,
+            [
+                "moy-ingest: Ollama is missing deepseek-r1:7b, nomic-embed-text",
+                "Hint: ollama pull deepseek-r1:7b; ollama pull nomic-embed-text",
+            ],
+        ),
+    ],
+)
+def test_a_real_run_stops_with_2_and_names_a_model_ollama_lacks(
+    tmp_path, capsys, pre_flight, missing, lines
+):
+    export_dir = write_export(tmp_path, two_chats())
+    pre_flight.missing = missing
+
+    code = main([str(export_dir)])
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == lines
+    assert pre_flight.calls == ["prepare", CHECKED]
+    assert pre_flight.graph.calls == []
+    assert not (tmp_path / "data").exists()
 
 
 def test_a_setting_with_a_value_it_cannot_take_exits_2(tmp_path, capsys, monkeypatch):
