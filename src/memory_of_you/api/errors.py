@@ -15,15 +15,32 @@ LOGGER = logging.getLogger(__name__)
 NOT_FOUND_MESSAGE = "There is nothing at this address."
 METHOD_NOT_ALLOWED_MESSAGE = "This address does not answer that method."
 VALIDATION_ERROR_MESSAGE = "The request is not valid."
+UNSUPPORTED_MEDIA_TYPE_MESSAGE = "Send the request as JSON."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
+
+
+class ApiError(Exception):
+    """A failure this module raises on purpose: a status, a code of the contract, and a message that is safe to show."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.message = message
 
 
 def error_response(
     status: int, code: str, message: str, headers: dict[str, str] | None = None
 ) -> JSONResponse:
-    """A failure as the envelope, the one error shape."""
+    """A failure as the envelope, the one error shape, never to be stored by the browser."""
     envelope = ErrorEnvelope(error=ErrorBody(code=code, message=message))
-    return JSONResponse(envelope.model_dump(), status_code=status, headers=headers)
+    never_stored = {"Cache-Control": "no-store", **(headers or {})}
+    return JSONResponse(envelope.model_dump(), status_code=status, headers=never_stored)
+
+
+async def raised_by_us(request: Request, error: ApiError) -> JSONResponse:
+    """A failure this module raised on purpose, in the envelope with its own code and message."""
+    return error_response(error.status, error.code, error.message)
 
 
 async def not_found_or_wrong_method(

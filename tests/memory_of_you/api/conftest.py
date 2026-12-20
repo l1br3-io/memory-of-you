@@ -132,7 +132,13 @@ class _Checking:
 
 
 async def no_engine(question: str, graph: Graph, settings: ApiSettings) -> Answer:
-    """The engine of an app no test of this area calls: a call fails that test."""
+    """The engine of an app no test of this area calls: a call fails that test.
+
+    The app turns the error into a 500 and logs `exception=AssertionError`, so
+    the test sees the call as a status it did not expect, under that log line.
+    Anything but an `Exception` would take the test client's portal down with
+    it, and the test would fail with a message about the portal instead.
+    """
     raise AssertionError("the engine was called")
 
 

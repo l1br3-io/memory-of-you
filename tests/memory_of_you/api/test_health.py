@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -187,7 +188,10 @@ def test_allowed_hosts_come_from_the_environment(monkeypatch):
 def test_just_serve_imports_an_app_built_by_the_factory():
     assert isinstance(app, FastAPI)
     assert create_app() is not app
-    assert [route.path for route in app.routes] == ["/api/health", "/api/answers"]
+    # An included router is one entry in `app.routes` in FastAPI 0.168, so the
+    # paths are read through its own iterator.
+    paths = [context.path for context in iter_route_contexts(app.routes)]
+    assert paths == ["/api/health", "/api/answers"]
 
 
 # ---- The assumption under the host check's tests ----

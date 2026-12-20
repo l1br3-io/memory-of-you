@@ -1,10 +1,12 @@
 """The request and response models: camelCase on the wire, snake_case in Python."""
 
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
+from memory_of_you.ask import Answer, RefusalReason
 from memory_of_you.graph import GraphHealth
 from memory_of_you.ollama import OllamaStatus
 
@@ -18,9 +20,15 @@ class Wire(BaseModel):
 
 
 class AnswerRequest(BaseModel):
-    """A question as it arrives. It is checked here, before the engine is called."""
+    """A question as it arrives. It is trimmed and checked here, before the engine is called."""
 
     question: str = Field(min_length=1, max_length=500)
+
+    @field_validator("question", mode="before")
+    @classmethod
+    def trimmed(cls, question: object) -> object:
+        """Trim first, so that the length measured is the question's and not the blank around it."""
+        return question.strip() if isinstance(question, str) else question
 
 
 class ErrorBody(Wire):
@@ -34,6 +42,66 @@ class ErrorEnvelope(Wire):
     """The one shape of every failure."""
 
     error: ErrorBody
+
+
+class Citation(Wire):
+    """One message an answer rests on, as the page shows it."""
+
+    chat_id: int
+    chat_name: str | None
+    message_id: int
+    sent_at: datetime | None  # None for a message without a time
+    sender: str
+    excerpt: str
+
+
+class AnswerBody(Wire):
+    text: str
+    citations: list[Citation]
+
+
+class Answered(Wire):
+    """A question answered: the answer and the messages it rests on."""
+
+    status: Literal["ANSWERED"] = "ANSWERED"
+    answer: AnswerBody
+
+
+class RefusalBody(Wire):
+    reason: RefusalReason
+    text: str
+
+
+class Refused(Wire):
+    """A question refused, with the reason: nothing of the model's is shown."""
+
+    status: Literal["REFUSED"] = "REFUSED"
+    refusal: RefusalBody
+
+
+def answered(result: Answer) -> Answered:
+    """The wire form of an answer: its text, and each message it rests on under its wire names."""
+    return Answered(
+        answer=AnswerBody(
+            text=result.text,
+            citations=[
+                Citation(
+                    chat_id=shown.chat_id,
+                    chat_name=shown.chat_name,
+                    message_id=shown.message_id,
+                    sent_at=shown.at,
+                    sender=shown.sender,
+                    excerpt=shown.excerpt,
+                )
+                for shown in result.citations
+            ],
+        )
+    )
+
+
+def refused(result: Answer) -> Refused:
+    """The wire form of a refusal: its reason and its text."""
+    return Refused(refusal=RefusalBody(reason=result.reason, text=result.text))
 
 
 class OllamaHealth(Wire):

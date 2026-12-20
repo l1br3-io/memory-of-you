@@ -10,22 +10,29 @@ from contextlib import (
 )
 from dataclasses import dataclass
 
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from memory_of_you import __version__
 from memory_of_you.api.errors import (
+    UNSUPPORTED_MEDIA_TYPE_MESSAGE,
+    ApiError,
     ErrorBoundary,
     invalid_request,
     not_found_or_wrong_method,
+    raised_by_us,
 )
 from memory_of_you.api.schemas import (
+    Answered,
     AnswerRequest,
     HealthResponse,
+    Refused,
+    answered,
     graph_state,
     ollama_health,
+    refused,
 )
 from memory_of_you.api.settings import ApiSettings
 from memory_of_you.ask import Answer, AskSettings, answer
@@ -78,6 +85,22 @@ async def graph_health(graph: Graph | None) -> GraphHealth | None:
     return None if graph is None else await graph.health()
 
 
+def json_only(request: Request) -> None:
+    """Refuse a body that was not sent as JSON, before it is read.
+
+    A page on another origin can send `text/plain`, a form or a file, and none
+    of those is JSON.
+    """
+    media_type = request.headers.get("content-type", "").split(";")[0]
+    if media_type.strip().lower() != "application/json":
+        raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", UNSUPPORTED_MEDIA_TYPE_MESSAGE)
+
+
+def no_store(response: Response) -> None:
+    """Tell the browser to keep no copy of what an API route answered: an answer is the owner's history."""
+    response.headers["Cache-Control"] = "no-store"
+
+
 def create_app(
     settings: ApiSettings | None = None,
     *,
@@ -110,13 +133,15 @@ def create_app(
         redoc_url=None,
         openapi_url=None,
         exception_handlers={
+            ApiError: raised_by_us,
             HTTPException: not_found_or_wrong_method,
             RequestValidationError: invalid_request,
         },
     )
     app.add_middleware(ErrorBoundary)
+    api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
 
-    @app.get("/api/health", response_model=HealthResponse)
+    @api.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         """Report each dependency as it is now, 200 whatever it says."""
         status = await ollama_status(settings, check_ollama)
@@ -130,11 +155,15 @@ def create_app(
             graph=graph,
         )
 
-    @app.post("/api/answers")
-    async def answers(request: AnswerRequest):
-        """Carry a validated question to the engine and return what it answers."""
-        return await engine(request.question, running.graph, settings)
+    @api.post("/answers")
+    async def answers(
+        request: AnswerRequest, _media_type: None = Depends(json_only)
+    ) -> Answered | Refused:
+        """Carry a validated question to the engine, and map what it answers to the wire."""
+        result = await engine(request.question, running.graph, settings)
+        return refused(result) if result.is_refused else answered(result)
 
+    app.include_router(api)
     return app
 
 
