@@ -434,7 +434,11 @@ def test_each_entry_becomes_one_message_with_every_field(tmp_path):
                     media_type="voice_message",
                 ),
                 fixtures.service(
-                    7, A_MINUTE_LATER, actor="MARKER-the-actor", actor_id="user9"
+                    7,
+                    A_MINUTE_LATER,
+                    actor="MARKER-the-actor",
+                    actor_id="user9",
+                    action="phone_call",
                 ),
             )
         ),
@@ -462,6 +466,7 @@ def test_each_entry_becomes_one_message_with_every_field(tmp_path):
             sender_id="user9",
             sender="MARKER-the-actor",
             is_mine=False,
+            text="[service: phone_call by MARKER-the-actor]",
         ),
     ]
 

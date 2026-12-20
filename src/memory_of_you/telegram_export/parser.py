@@ -12,7 +12,7 @@ from memory_of_you.telegram_export.model import (
     Message,
     MessageKind,
 )
-from memory_of_you.telegram_export.text import render_text
+from memory_of_you.telegram_export.text import message_text, service_line, string_of
 
 RESULT_FILE = "result.json"
 UNSUPPORTED_TEXT = "[unsupported message type]"
@@ -54,7 +54,7 @@ def load_export(export_dir: Path) -> Export:
         chats.append(
             Chat(
                 id=chat_id,
-                name=_string(chat_entry, "name"),
+                name=string_of(chat_entry, "name"),
                 kind=_chat_kind(chat_entry.get("type")),
             )
         )
@@ -129,9 +129,9 @@ def _message(
         raise _mismatch(f"{where} has no date_unixtime")
     sender = sender_id = None
     if kind is MessageKind.MESSAGE:
-        sender, sender_id = _string(raw, "from"), _string(raw, "from_id")
+        sender, sender_id = string_of(raw, "from"), string_of(raw, "from_id")
     elif kind is MessageKind.SERVICE:
-        sender, sender_id = _string(raw, "actor"), _string(raw, "actor_id")
+        sender, sender_id = string_of(raw, "actor"), string_of(raw, "actor_id")
     return Message(
         chat_id=chat_id,
         id=message_id,
@@ -140,12 +140,21 @@ def _message(
         sender_id=sender_id,
         sender=sender,
         is_mine=_own_message(sender_id, owner_id),
-        text=UNSUPPORTED_TEXT if kind is MessageKind.UNSUPPORTED else render_text(raw),
+        text=_text(raw, kind),
         reply_to=_integer_or_none(raw, "reply_to_message_id"),
         edited_at=_moment(raw.get("edited_unixtime")),
-        forwarded_from=_string(raw, "forwarded_from"),
-        media_type=_string(raw, "media_type"),
+        forwarded_from=string_of(raw, "forwarded_from"),
+        media_type=string_of(raw, "media_type"),
     )
+
+
+def _text(raw: dict[str, object], kind: MessageKind) -> str:
+    """What an entry says by its kind: an unsupported one is a placeholder, a service one a description, and a message its media in front of its text."""
+    if kind is MessageKind.UNSUPPORTED:
+        return UNSUPPORTED_TEXT
+    if kind is MessageKind.SERVICE:
+        return service_line(raw)
+    return message_text(raw)
 
 
 def _order(message: Message) -> tuple[bool, datetime, int]:
@@ -194,12 +203,6 @@ def _integer_or_none(holder: dict[str, object], key: str) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
-
-
-def _string(holder: dict[str, object], key: str) -> str | None:
-    """A string the holder may carry; absent or of another type reads as absent."""
-    value = holder.get(key)
-    return value if isinstance(value, str) else None
 
 
 def _moment(value: object) -> datetime | None:

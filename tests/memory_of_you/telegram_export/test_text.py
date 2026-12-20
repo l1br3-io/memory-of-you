@@ -149,3 +149,162 @@ def test_a_message_carrying_only_rich_message_gets_its_placeholder_and_is_counte
     assert text_of(tmp_path, entry) == "[rich message]"
 
     assert load_export(tmp_path).message_count() == 1
+
+
+# Each kind of media by the key that marks it, with the word it stands as. The
+# objects inside hold the keys the exporter writes; only the outer key is read.
+MEDIA = [
+    ("photo", {"photo": "photos/photo_1.jpg"}, "[photo]"),
+    ("file", {"file": "files/document_1.pdf"}, "[file]"),
+    (
+        "contact",
+        {
+            "contact_information": {
+                "first_name": "Ada",
+                "last_name": "L",
+                "phone_number": "+1 555 0100",
+            }
+        },
+        "[contact]",
+    ),
+    (
+        "location",
+        {"location_information": {"latitude": 1.5, "longitude": 2.5}},
+        "[location]",
+    ),
+    (
+        "poll",
+        {"poll": {"question": "Lunch?", "closed": "false", "total_voters": "2"}},
+        "[poll]",
+    ),
+    (
+        "game",
+        {"game_title": "A game", "game_description": "A game description"},
+        "[game]",
+    ),
+    (
+        "invoice",
+        {
+            "invoice_information": {
+                "title": "A thing",
+                "description": "One thing",
+                "amount": "1",
+                "currency": "USD",
+            }
+        },
+        "[invoice]",
+    ),
+    (
+        "todo list",
+        {"todo_list": {"title": "Shopping", "others_can_append": "false"}},
+        "[todo list]",
+    ),
+    (
+        "giveaway",
+        {"giveaway_information": {"quantity": "1", "months": "1"}},
+        "[giveaway]",
+    ),
+    ("giveaway results", {"giveaway_results": {"channel": "1"}}, "[giveaway]"),
+]
+
+# Every `media_type` the exporter writes, each standing as itself.
+DOCUMENTED_MEDIA_TYPES = [
+    "sticker",
+    "video_message",
+    "voice_message",
+    "animation",
+    "video_file",
+    "audio_file",
+]
+
+
+@pytest.mark.parametrize(
+    "name, fields, expected", MEDIA, ids=[name for name, _, _ in MEDIA]
+)
+def test_each_media_kind_stands_as_its_documented_word(
+    tmp_path, name, fields, expected
+):
+    assert text_of(tmp_path, message_entry(**fields)) == expected
+
+
+@pytest.mark.parametrize("media_type", DOCUMENTED_MEDIA_TYPES)
+def test_a_file_with_a_media_type_stands_as_that_type(tmp_path, media_type):
+    entry = message_entry(file="files/voice_1.ogg", media_type=media_type)
+
+    assert text_of(tmp_path, entry) == f"[{media_type}]"
+
+
+def test_media_stands_in_front_of_the_caption(tmp_path):
+    entry = message_entry(photo="photos/photo_1.jpg", text="Look")
+
+    assert text_of(tmp_path, entry) == "[photo] Look"
+
+
+def test_a_message_with_no_media_gets_no_prefix(tmp_path):
+    assert text_of(tmp_path, message_entry(text="Hello")) == "Hello"
+
+
+def test_a_media_type_without_a_file_gives_no_prefix(tmp_path):
+    entry = message_entry(text="Hello", media_type="voice_message")
+
+    assert text_of(tmp_path, entry) == "Hello"
+
+
+def test_a_skipped_file_still_stands_as_its_kind(tmp_path):
+    # The exporter writes a sentence in place of a path it skipped. It is never read as a path.
+    entry = message_entry(
+        file="(File not included. Change data exporting settings to download.)",
+        media_type="voice_message",
+    )
+
+    assert text_of(tmp_path, entry) == "[voice_message]"
+
+
+def test_a_location_with_no_valid_point_still_stands_as_a_location(tmp_path):
+    # The exporter writes the key with null in place of a point it has none for.
+    assert text_of(tmp_path, message_entry(location_information=None)) == "[location]"
+
+
+def service_entry(**fields: Any) -> dict[str, Any]:
+    """One service entry carrying `fields`."""
+    return fixtures.service(1, "1609495200", **fields)
+
+
+def test_a_service_message_reads_as_its_action_by_its_actor(tmp_path):
+    entry = service_entry(action="phone_call", actor="Alice")
+
+    assert text_of(tmp_path, entry) == "[service: phone_call by Alice]"
+
+
+def test_the_members_follow_the_actor(tmp_path):
+    entry = service_entry(
+        action="invite_members", actor="Alice", members=["Bob", "Carol"]
+    )
+
+    assert text_of(tmp_path, entry) == "[service: invite_members by Alice: Bob, Carol]"
+
+
+def test_a_service_message_with_no_action_reads_its_information_text(tmp_path):
+    entry = service_entry(actor="Alice", information_text="did something")
+
+    assert text_of(tmp_path, entry) == "[service: did something]"
+
+
+def test_an_action_the_exporter_writes_without_an_actor_has_no_actor_part(tmp_path):
+    # A payment, a bot allowed, a passport request: the exporter writes these with no actor.
+    entry = service_entry(action="send_payment", amount="1", currency="USD")
+
+    assert text_of(tmp_path, entry) == "[service: send_payment]"
+
+
+@pytest.mark.parametrize("members", [[], [None]], ids=["none", "no-name"])
+def test_members_that_name_nobody_add_nothing(tmp_path, members):
+    entry = service_entry(action="create_group", actor="Alice", members=members)
+
+    assert text_of(tmp_path, entry) == "[service: create_group by Alice]"
+
+
+def test_an_actor_with_no_display_name_is_left_out(tmp_path):
+    entry = service_entry(action="pin_message", actor=None, actor_id="user9")
+
+    assert text_of(tmp_path, entry) == "[service: pin_message]"
