@@ -27,6 +27,7 @@ from memory_of_you.api.errors import (
     raised_by_us,
     sorted_by_ollama,
 )
+from memory_of_you.api.middleware import Hardening
 from memory_of_you.api.schemas import (
     Answered,
     AnswerRequest,
@@ -169,6 +170,9 @@ def create_app(
         },
     )
     app.add_middleware(ErrorBoundary)
+    # Added after the boundary, so that it wraps it: a 500 made by the
+    # boundary leaves with the security headers and gets its log line.
+    app.add_middleware(Hardening, allowed_hosts=settings.allowed_hosts)
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
 
     @api.get("/health", response_model=HealthResponse)

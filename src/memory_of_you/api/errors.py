@@ -19,6 +19,7 @@ VALIDATION_ERROR_MESSAGE = "The request is not valid."
 UNSUPPORTED_MEDIA_TYPE_MESSAGE = "Send the request as JSON."
 ANSWER_TIMEOUT_MESSAGE = "The question took too long to answer."
 GRAPH_UNAVAILABLE_MESSAGE = "The graph could not answer. The server log says why."
+INVALID_HOST_MESSAGE = "This server answers only on its own address."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
 
 
