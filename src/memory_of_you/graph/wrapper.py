@@ -1,13 +1,15 @@
 """The graph as the rest of the project sees it. Graphiti stays behind this module."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
 from graphiti_core import Graphiti
 from graphiti_core.driver.relate_driver import RelateDriver
+from graphiti_core.nodes import EpisodicNode
 
 from memory_of_you.errors import MoyError
 from memory_of_you.graph.client import build_graph
@@ -24,6 +26,14 @@ class GraphHealth:
     storage_form: str  # "file", "directory" or "none"
 
 
+@dataclass(frozen=True, slots=True)
+class EpisodeRecord:
+    uuid: str
+    name: str
+    content: str
+    valid_at: datetime  # timezone-aware UTC
+
+
 class GraphError(MoyError):
     """A call into the graph failed. `cause` names the exception's class, never its text."""
 
@@ -33,6 +43,10 @@ class GraphError(MoyError):
 
 
 class Graph(Protocol):
+    async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]: ...
+
+    async def search_episodes(self, query: str) -> list[EpisodeRecord]: ...
+
     async def health(self) -> GraphHealth: ...
 
     async def close(self) -> None: ...
@@ -42,11 +56,30 @@ class EmbeddedGraph:
     """The graph on an embedded database, in front of a Graphiti object."""
 
     def __init__(
-        self, graphiti: Graphiti, driver: RelateDriver, storage_form: str
+        self, graphiti: Graphiti, driver: RelateDriver, settings: GraphSettings
     ) -> None:
         self._graphiti = graphiti
         self._driver = driver
-        self._storage_form = storage_form
+        self._storage_form = _storage_form(settings.graph_file)
+        self._group_id = settings.group_id
+        self._episode_limit = settings.episode_limit
+
+    async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]:
+        """Return the episodes that exist, in the order asked; unknown uuids are absent."""
+        asked = list(uuids)
+        nodes = await self._graphiti.nodes.episode.get_by_uuids(asked, self._group_id)
+        by_uuid = {node.uuid: _record(node) for node in nodes}
+        return [by_uuid[uuid] for uuid in asked if uuid in by_uuid]
+
+    async def search_episodes(self, query: str) -> list[EpisodeRecord]:
+        """Find episodes by the words of their content, the best first, at most `episode_limit`."""
+        results = await self._graphiti.search(
+            query,
+            group_ids=[self._group_id],
+            scope="episodes",
+            limit=self._episode_limit,
+        )
+        return [_record(node) for node in results.episodes]
 
     async def health(self) -> GraphHealth:
         """Report whether the database answers now, and the form it is stored in."""
@@ -59,6 +92,10 @@ class EmbeddedGraph:
 
     async def close(self) -> None:
         await self._graphiti.close()
+
+
+def _record(node: EpisodicNode) -> EpisodeRecord:
+    return EpisodeRecord(node.uuid, node.name, node.content, node.valid_at)
 
 
 def _storage_form(path: Path) -> str:
@@ -96,7 +133,7 @@ async def open_graph(settings: GraphSettings) -> AsyncIterator[Graph]:
     # to ours and its text travels nowhere.
     if failure is not None:
         raise failure
-    graph = EmbeddedGraph(graphiti, driver, _storage_form(path))
+    graph = EmbeddedGraph(graphiti, driver, settings)
     try:
         yield graph
     finally:
