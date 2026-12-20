@@ -1,0 +1,50 @@
+/* The design tokens. Every colour, spacing and type size the page uses is
+   named here; global.css reads them and holds no value of its own. */
+
+:root {
+  /* Spacing: one scale. */
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-24: 24px;
+  --space-32: 32px;
+  --space-48: 48px;
+
+  /* Type: one scale of sizes, then its weights and leading. */
+  --text-14: 14px;
+  --text-16: 16px;
+  --text-20: 20px;
+  --text-24: 24px;
+  --text-32: 32px;
+  --weight-regular: 400;
+  --weight-semibold: 600;
+  --leading-tight: 1.2;
+  --leading-body: 1.5;
+  --font-stack: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --measure: 68ch;
+
+  /* Colour: a neutral scale with one accent, a deep teal. A text colour must
+     clear 4.5:1 against each background it sits on. */
+  --color-page: #fafaf8;
+  --color-surface: #ffffff;
+  --color-text: #1c1c1a;
+  --color-text-muted: #5c5c58;
+  --color-border: #8a8a85;
+  --color-accent: #0d6b6b;
+  --color-on-accent: #ffffff;
+
+  /* Semantic colours: a text colour and the tint it sits on. */
+  --color-success: #1a6b3a;
+  --color-success-bg: #e8f3ec;
+  --color-warning: #7a4f00;
+  --color-warning-bg: #fdf3dc;
+  --color-error: #a32121;
+  --color-error-bg: #fbeaea;
+
+  /* Shape. */
+  --radius-small: 4px;
+  --border-width: 1px;
+  --focus-width: 2px;
+  --focus-offset: 2px;
+}

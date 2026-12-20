@@ -1,0 +1,94 @@
+/* The page's styles. Every colour, spacing and type size here is a token
+   from tokens.css. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  color-scheme: light;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-stack);
+  font-size: var(--text-16);
+  line-height: var(--leading-body);
+  color: var(--color-text);
+  background-color: var(--color-page);
+}
+
+h1,
+h2 {
+  margin: 0;
+  line-height: var(--leading-tight);
+}
+
+h1 {
+  font-size: var(--text-32);
+}
+
+h2 {
+  font-size: var(--text-24);
+}
+
+/* Focus is always visible. */
+:focus-visible {
+  outline: var(--focus-width) solid var(--color-accent);
+  outline-offset: var(--focus-offset);
+}
+
+/* The question form: the label above, the field and the Ask button on one
+   row, so it holds at every width down to 320 pixels. */
+.question-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-8) var(--space-12);
+  max-width: var(--measure);
+}
+
+.question-form label {
+  grid-column: 1 / -1;
+  font-size: var(--text-14);
+  font-weight: var(--weight-semibold);
+}
+
+.question-form input {
+  grid-column: 1;
+  min-width: 0;
+  padding: var(--space-8) var(--space-12);
+  font: inherit;
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-small);
+}
+
+.question-form button {
+  grid-column: 2;
+  padding: var(--space-8) var(--space-16);
+  font: inherit;
+  font-weight: var(--weight-semibold);
+  color: var(--color-on-accent);
+  background-color: var(--color-accent);
+  border: var(--border-width) solid var(--color-accent);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.question-form input:disabled,
+.question-form button:disabled {
+  color: var(--color-text-muted);
+  background-color: var(--color-page);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
+.field-message {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: var(--text-14);
+  color: var(--color-error);
+}
