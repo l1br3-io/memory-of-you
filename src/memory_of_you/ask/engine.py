@@ -7,9 +7,12 @@ from enum import StrEnum
 from typing import cast
 
 from memory_of_you.ask.prompt import (
+    BLANK_ANSWER,
     BLOCK_SEPARATOR,
-    SYSTEM_TEXT,
+    NO_CITATION,
+    TOO_LONG_ANSWER,
     AnswerDraft,
+    system_text,
     user_message,
 )
 from memory_of_you.ask.settings import AskSettings
@@ -17,6 +20,7 @@ from memory_of_you.graph import Graph
 from memory_of_you.ingest import ParsedEpisode, parse_body
 
 EXCERPT_MAX_CHARS = 200
+MAX_ASKS = 2  # the first ask and one corrective retry
 SYSTEM = "system"
 USER = "user"
 
@@ -88,10 +92,18 @@ async def answer(question: str, graph: Graph, settings: AskSettings) -> Answer:
     evidence = await read_evidence(
         graph, found.episode_ids, settings.evidence_max_chars
     )
-    draft = await _ask(graph, evidence.bodies, asked, settings)
-    if not draft.supported:
-        raise NotImplementedError
-    return _answered(draft, _citable(evidence), settings.max_citations)
+    citable = _citable(evidence)
+    added: str | None = None
+    for _ in range(MAX_ASKS):
+        draft = await _ask(graph, evidence.bodies, asked, settings, added)
+        if not draft.supported:
+            return _refusal(RefusalReason.NOT_IN_HISTORY)
+        citations = _citations(draft, citable, settings.max_citations)
+        problems = _problems(draft, citations, settings.max_answer_chars)
+        if not problems:
+            return Answer(False, draft.answer.strip(), citations, None)
+        added = " ".join(problems)
+    return _refusal(RefusalReason.INVALID_MODEL_OUTPUT)
 
 
 async def read_evidence(graph: Graph, uuids: Sequence[str], max_chars: int) -> Evidence:
@@ -118,10 +130,17 @@ async def read_evidence(graph: Graph, uuids: Sequence[str], max_chars: int) -> E
 
 
 async def _ask(
-    graph: Graph, bodies: Sequence[str], question: str, settings: AskSettings
+    graph: Graph,
+    bodies: Sequence[str],
+    question: str,
+    settings: AskSettings,
+    added: str | None = None,
 ) -> AnswerDraft:
-    """Ask the model once: the system text, then the evidence followed by the question."""
-    messages = [(SYSTEM, SYSTEM_TEXT), (USER, user_message(bodies, question))]
+    """Ask the model once: the system text, with the line naming the last reply's problem under it when there is one, then the evidence followed by the question."""
+    messages = [
+        (SYSTEM, system_text(added)),
+        (USER, user_message(bodies, question)),
+    ]
     reply = await graph.complete_json(
         messages,
         AnswerDraft,
@@ -151,17 +170,31 @@ def _citable(evidence: Evidence) -> dict[tuple[int, int], Citation]:
     return citable
 
 
-def _answered(
+def _citations(
     draft: AnswerDraft, citable: dict[tuple[int, int], Citation], max_citations: int
-) -> Answer:
-    """The answered result for a supported draft: its text, and each message it names cited once, at most `max_citations` of them."""
-    named: dict[tuple[int, int], None] = {}
+) -> tuple[Citation, ...]:
+    """The evidence lines the draft names, in its order, each once and at most `max_citations`; a name that is no evidence line is left out."""
+    kept: dict[tuple[int, int], Citation] = {}
     for ref in draft.citations:
-        named.setdefault((ref.chat_id, ref.message_id), None)
-    if not named:
-        raise NotImplementedError
-    citations = tuple(citable[key] for key in list(named)[:max_citations])
-    return Answer(False, draft.answer, citations, None)
+        line = citable.get((ref.chat_id, ref.message_id))
+        if line is not None:
+            kept.setdefault((ref.chat_id, ref.message_id), line)
+    return tuple(list(kept.values())[:max_citations])
+
+
+def _problems(
+    draft: AnswerDraft, citations: tuple[Citation, ...], max_chars: int
+) -> list[str]:
+    """Why a supported draft cannot be shown, in the spec's order; empty when it can."""
+    problems: list[str] = []
+    if not citations:
+        problems.append(NO_CITATION)
+    text = draft.answer.strip()
+    if not text:
+        problems.append(BLANK_ANSWER)
+    elif len(text) > max_chars:
+        problems.append(TOO_LONG_ANSWER.format(max_chars=max_chars))
+    return problems
 
 
 def _checked_question(question: str, max_chars: int) -> str:

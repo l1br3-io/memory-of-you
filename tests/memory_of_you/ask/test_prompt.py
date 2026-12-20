@@ -5,7 +5,15 @@ import os
 import pytest
 from pydantic import ValidationError
 
-from memory_of_you.ask.prompt import SYSTEM_TEXT, AnswerDraft, user_message
+from memory_of_you.ask.prompt import (
+    BLANK_ANSWER,
+    NO_CITATION,
+    SYSTEM_TEXT,
+    TOO_LONG_ANSWER,
+    AnswerDraft,
+    system_text,
+    user_message,
+)
 from memory_of_you.ask.settings import AskSettings
 from memory_of_you.graph import GraphSettings
 
@@ -68,6 +76,29 @@ def test_the_user_message_holds_the_bodies_in_order_then_the_question():
 
 def test_the_user_message_without_a_body_holds_the_question_alone():
     assert user_message([], "When?") == "Question: When?"
+
+
+def test_the_system_text_without_a_problem_is_the_specs_text():
+    assert system_text() == SYSTEM_TEXT
+
+
+def test_the_system_text_with_a_problem_adds_one_line_under_the_text():
+    assert system_text(NO_CITATION) == f"{SYSTEM_TEXT}\n{NO_CITATION}"
+
+
+@pytest.mark.parametrize(
+    "line",
+    [NO_CITATION, BLANK_ANSWER, TOO_LONG_ANSWER.format(max_chars=2000)],
+    ids=["no-citation", "blank", "too-long"],
+)
+def test_each_problem_is_one_line(line):
+    assert "\n" not in line
+
+
+def test_the_too_long_line_names_the_limit():
+    line = TOO_LONG_ANSWER.format(max_chars=500)
+
+    assert line.count("500") == 2
 
 
 def test_a_well_formed_reply_is_accepted():
