@@ -1,6 +1,7 @@
 """Tests for memory_of_you.ingest.runner: one export, parsed, planned and reported; a dry run writes nothing, a real run writes one episode at a time."""
 
 import asyncio
+import logging
 import os
 import sqlite3
 from datetime import UTC, datetime
@@ -601,3 +602,29 @@ def test_the_fake_raises_on_one_call_on_demand():
     asyncio.run(graph.add_episode(EPISODE))
 
     assert graph.calls == [EPISODE, EPISODE, EPISODE]
+
+
+# ---- Privacy ----
+
+
+def test_no_log_record_or_output_line_carries_a_marker_after_a_run(
+    tmp_path, capsys, caplog
+):
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(tmp_path / "data")
+    graph = FakeGraph()
+    graph.failing.add(planned_episodes(export_dir, settings)[6].uuid)
+    caplog.set_level(logging.DEBUG)
+
+    report = real_run(export_dir, settings, graph)
+
+    # The markers were there to leak: each is in what the graph was given.
+    assert (report.episodes_done, report.episodes_failed) == (9, 1)
+    assert all(
+        marker in call.body for call in graph.calls for marker in fixtures.MARKERS
+    )
+    output = capsys.readouterr()
+    for marker in fixtures.MARKERS:
+        assert marker not in caplog.text
+        assert marker not in output.out
+        assert marker not in output.err

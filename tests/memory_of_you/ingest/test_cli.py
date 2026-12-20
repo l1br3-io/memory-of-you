@@ -1,5 +1,6 @@
 """Tests for memory_of_you.ingest.cli: the command called in-process, with its exit code and the report it prints."""
 
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,6 +19,7 @@ from tests.memory_of_you.ingest.test_runner import (
     two_chats,
     write_export,
 )
+from tests.memory_of_you.telegram_export import fixtures
 
 BOTH_MODELS = ("deepseek-r1:7b", "nomic-embed-text")
 CHECKED = ("check", BOTH_MODELS)
@@ -289,3 +291,28 @@ def test_a_call_with_no_folder_cannot_start():
         main([])
 
     assert stopped.value.code == 2
+
+
+# ---- Privacy ----
+
+
+def test_no_log_record_or_output_line_carries_a_marker_after_a_command_line_call(
+    tmp_path, capsys, caplog, pre_flight
+):
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    pre_flight.graph.failing.add(planned_episodes(export_dir, IngestSettings())[6].uuid)
+    caplog.set_level(logging.DEBUG)
+
+    assert main([str(export_dir)]) == 1
+
+    # The markers were there to leak: each is in what the graph was given.
+    assert all(
+        marker in call.body
+        for call in pre_flight.graph.calls
+        for marker in fixtures.MARKERS
+    )
+    captured = capsys.readouterr()
+    for marker in fixtures.MARKERS:
+        assert marker not in caplog.text
+        assert marker not in captured.out
+        assert marker not in captured.err
