@@ -73,6 +73,10 @@ fmt *args='':
 sync:
     just quietly "uv sync"
 
+# Import a Telegram Desktop export (a folder holding result.json).
+ingest *args:
+    uv run moy-ingest {{args}}
+
 # Serve the app locally (requires Ollama running for full behavior).
 serve host='127.0.0.1' port='8000':
     uv run uvicorn memory_of_you.api.app:app --host {{host}} --port {{port}}
