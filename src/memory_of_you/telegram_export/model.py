@@ -46,7 +46,7 @@ class Message:
     kind: MessageKind
     sender_id: str | None  # raw prefixed id such as "user123" or "channel456"
     sender: str | None  # display name: "from", or "actor" for service messages
-    is_mine: bool | None  # None when the export carries no owner id
+    is_mine: bool | None  # None with no owner id in the export, or no sender id here
     text: str  # rendered text, service description, or a placeholder
     reply_to: int | None
     edited_at: datetime | None

@@ -448,6 +448,7 @@ def test_each_entry_becomes_one_message_with_every_field(tmp_path):
             AT,
             sender_id="user5",
             sender=SENDER_MARKER,
+            is_mine=True,
             reply_to=-1000000005,
             edited_at=AT + timedelta(minutes=10),
             forwarded_from="MARKER-forwarded-from",
@@ -459,6 +460,7 @@ def test_each_entry_becomes_one_message_with_every_field(tmp_path):
             kind=MessageKind.SERVICE,
             sender_id="user9",
             sender="MARKER-the-actor",
+            is_mine=False,
         ),
     ]
 
@@ -574,7 +576,11 @@ def test_an_unsupported_entry_with_only_an_id_and_a_type_parses_like_any_other(
     export = load_export(tmp_path)
 
     # An entry with no time comes after every timed one, whatever its place in the file.
-    sent_by_the_marker = {"sender_id": "user5", "sender": SENDER_MARKER}
+    sent_by_the_marker = {
+        "sender_id": "user5",
+        "sender": SENDER_MARKER,
+        "is_mine": True,
+    }
     assert list(export.messages(1)) == [
         message_of(1, AT, **sent_by_the_marker),
         message_of(2, A_MINUTE_AFTER, **sent_by_the_marker),
@@ -644,3 +650,81 @@ def test_message_count_covers_the_left_chats_too(tmp_path):
 
     assert export.message_count() == 3
     assert [(message.chat_id, message.id) for message in export.messages(3)] == [(3, 1)]
+
+
+# The owner of every export built from the markers is user 5, so these are the
+# sender ids an entry of it can carry, and what each says about whose it is.
+OWNERSHIP = [
+    ("user5", True),
+    ("user7", False),
+    ("user50", False),
+    ("channel5", False),
+    ("chat5", False),
+    (5, None),
+]
+
+
+@pytest.mark.parametrize(
+    "from_id, is_mine", OWNERSHIP, ids=[str(from_id) for from_id, _ in OWNERSHIP]
+)
+def test_is_mine_is_true_only_for_the_owners_own_id(tmp_path, from_id, is_mine):
+    fixtures.write_document(
+        tmp_path,
+        export_with_markers(chat_with_markers(entry_with_markers(1, from_id=from_id))),
+    )
+
+    assert load_export(tmp_path).messages(1)[0].is_mine is is_mine
+
+
+@pytest.mark.parametrize(
+    "actor_id, is_mine", [("user5", True), ("user7", False)], ids=["owner", "other"]
+)
+def test_a_service_entry_is_the_owners_when_its_actor_id_is(
+    tmp_path, actor_id, is_mine
+):
+    fixtures.write_document(
+        tmp_path,
+        export_with_markers(
+            chat_with_markers(
+                fixtures.service(
+                    1, "1609495200", actor=SENDER_MARKER, actor_id=actor_id
+                )
+            )
+        ),
+    )
+
+    assert load_export(tmp_path).messages(1)[0].is_mine is is_mine
+
+
+def test_no_message_is_anyones_when_the_export_carries_no_owner_id(tmp_path):
+    document = without(
+        "personal_information",
+        export_with_markers(
+            chat_with_markers(
+                entry_with_markers(1),
+                entry_with_markers(2, from_id="user7"),
+                {"id": 3, "type": "unsupported"},
+            )
+        ),
+    )
+
+    fixtures.write_document(tmp_path, document)
+
+    assert [message.is_mine for message in load_export(tmp_path).messages(1)] == [
+        None,
+        None,
+        None,
+    ]
+
+
+def test_an_entry_without_a_sender_id_is_nobodys_even_with_an_owner(tmp_path):
+    fixtures.write_document(
+        tmp_path,
+        export_with_markers(
+            chat_with_markers(
+                {"id": 3, "type": "message", "date_unixtime": "1609495200"}
+            )
+        ),
+    )
+
+    assert load_export(tmp_path).messages(1)[0].is_mine is None

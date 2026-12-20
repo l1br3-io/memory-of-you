@@ -27,6 +27,7 @@ def load_export(export_dir: Path) -> Export:
     entries = _chat_list(document, "chats")
     if "left_chats" in document:
         entries = entries + _chat_list(document, "left_chats")
+    owner_id = _owner_id(document)
     chats: list[Chat] = []
     messages: dict[int, tuple[Message, ...]] = {}
     for number, raw_chat in enumerate(entries, start=1):
@@ -39,7 +40,9 @@ def load_export(export_dir: Path) -> Export:
         messages[chat_id] = tuple(
             sorted(
                 (
-                    _message(raw_message, chat_id, f"message {index} of {where}")
+                    _message(
+                        raw_message, chat_id, f"message {index} of {where}", owner_id
+                    )
                     for index, raw_message in enumerate(
                         _list(chat_entry, "messages", where), start=1
                     )
@@ -54,7 +57,7 @@ def load_export(export_dir: Path) -> Export:
                 kind=_chat_kind(chat_entry.get("type")),
             )
         )
-    return Export(owner_id=_owner_id(document), chats=chats, _messages=messages)
+    return Export(owner_id=owner_id, chats=chats, _messages=messages)
 
 
 def _read_document(path: Path) -> object:
@@ -112,7 +115,9 @@ def _mismatch(what: str) -> ExportError:
     )
 
 
-def _message(raw_message: object, chat_id: int, where: str) -> Message:
+def _message(
+    raw_message: object, chat_id: int, where: str, owner_id: int | None
+) -> Message:
     """One entry as a `Message`; only `id` and `type` have to be there, a message or a service entry needs a time too, and every other key is read by kind."""
     raw = _object(raw_message, where)
     message_id = _integer(raw, "id", where)
@@ -133,8 +138,8 @@ def _message(raw_message: object, chat_id: int, where: str) -> Message:
         kind=kind,
         sender_id=sender_id,
         sender=sender,
-        # Whose message this is, and what it says, are not read yet.
-        is_mine=None,
+        is_mine=_own_message(sender_id, owner_id),
+        # What it says is not read yet.
         text=UNSUPPORTED_TEXT if kind is MessageKind.UNSUPPORTED else "",
         reply_to=_integer_or_none(raw, "reply_to_message_id"),
         edited_at=_moment(raw.get("edited_unixtime")),
@@ -205,6 +210,13 @@ def _moment(value: object) -> datetime | None:
         return datetime.fromtimestamp(int(value), UTC)
     except (OSError, OverflowError, ValueError):
         return None
+
+
+def _own_message(sender_id: str | None, owner_id: int | None) -> bool | None:
+    """Whether the sender is the owner, which only their ids can tell; with either id missing it is `None`."""
+    if owner_id is None or sender_id is None:
+        return None
+    return sender_id == f"user{owner_id}"
 
 
 def _owner_id(document: dict[str, object]) -> int | None:
