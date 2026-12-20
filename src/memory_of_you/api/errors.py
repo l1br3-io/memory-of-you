@@ -9,6 +9,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from memory_of_you.api.schemas import ErrorBody, ErrorEnvelope
+from memory_of_you.ollama import OllamaStatus
 
 LOGGER = logging.getLogger(__name__)
 
@@ -16,6 +17,8 @@ NOT_FOUND_MESSAGE = "There is nothing at this address."
 METHOD_NOT_ALLOWED_MESSAGE = "This address does not answer that method."
 VALIDATION_ERROR_MESSAGE = "The request is not valid."
 UNSUPPORTED_MEDIA_TYPE_MESSAGE = "Send the request as JSON."
+ANSWER_TIMEOUT_MESSAGE = "The question took too long to answer."
+GRAPH_UNAVAILABLE_MESSAGE = "The graph could not answer. The server log says why."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
 
 
@@ -41,6 +44,18 @@ def error_response(
 async def raised_by_us(request: Request, error: ApiError) -> JSONResponse:
     """A failure this module raised on purpose, in the envelope with its own code and message."""
     return error_response(error.status, error.code, error.message)
+
+
+def sorted_by_ollama(status: OllamaStatus) -> ApiError:
+    """A graph failure, sorted by what Ollama serves now, so the owner learns whether to start Ollama or look at the graph."""
+    missing = list(status.missing_models)
+    if not status.is_reachable or missing:
+        return ApiError(
+            503,
+            "OLLAMA_UNREACHABLE",
+            f"Ollama cannot answer now. Missing models: {', '.join(missing)}.",
+        )
+    return ApiError(503, "GRAPH_UNAVAILABLE", GRAPH_UNAVAILABLE_MESSAGE)
 
 
 async def not_found_or_wrong_method(

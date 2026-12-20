@@ -1,12 +1,22 @@
-"""Tests for memory_of_you.api.app: a question comes back as an answer or a refusal, camelCase on the wire."""
+"""Tests for memory_of_you.api.app: a question comes back as an answer or a refusal, camelCase on the wire, or as the one failure it was."""
 
+import asyncio
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from threading import Event
 
 import pytest
 
-from memory_of_you.ask import Answer, Citation, RefusalReason
-from tests.memory_of_you.api.conftest import QUESTION, ScriptedEngine, envelope
+from memory_of_you.ask import Answer, AskTimeout, Citation, RefusalReason
+from memory_of_you.graph import GraphError
+from tests.memory_of_you.api.conftest import (
+    QUESTION,
+    FakeOllama,
+    ScriptedEngine,
+    envelope,
+)
 
 BODY = json.dumps(QUESTION)
 A_CITATION = Citation(
@@ -230,3 +240,172 @@ def test_a_500_is_not_stored_either(api):
 
     assert response.status_code == 500
     assert response.headers["cache-control"] == "no-store"
+
+
+# ---- When the engine fails ----
+
+A_GRAPH_ERROR = GraphError(
+    "GRAPH_SEARCH_FAILED", "Searching the graph failed (marker).", "marker"
+)
+GRAPHS = {
+    "code": "GRAPH_UNAVAILABLE",
+    "message": "The graph could not answer. The server log says why.",
+}
+
+
+def test_a_question_that_takes_too_long_is_a_504(api):
+    api.engine = ScriptedEngine(AskTimeout())
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.status_code == 504
+    assert response.json() == {
+        "error": {
+            "code": "ANSWER_TIMEOUT",
+            "message": "The question took too long to answer.",
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "ollama, settings, missing",
+    [
+        (FakeOllama(up=False), {}, "deepseek-r1:7b, nomic-embed-text"),
+        (
+            FakeOllama(installed=["nomic-embed-text"]),
+            {},
+            "deepseek-r1:7b",
+        ),
+        (FakeOllama(), {"answer_model": "qwen3:4b"}, "qwen3:4b"),
+    ],
+    ids=[
+        "Ollama does not answer",
+        "a graph model is missing",
+        "the answer model is missing",
+    ],
+)
+def test_a_graph_failure_is_ollamas_when_ollama_cannot_answer(
+    api, ollama, settings, missing
+):
+    api.engine = ScriptedEngine(A_GRAPH_ERROR)
+    api.ollama = ollama
+
+    with api.serving(api.settings(**settings)) as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {
+            "code": "OLLAMA_UNREACHABLE",
+            "message": f"Ollama cannot answer now. Missing models: {missing}.",
+        }
+    }
+    assert "marker" not in response.text
+
+
+def test_the_sort_of_a_graph_failure_comes_from_a_live_ollama_check(api):
+    api.engine = ScriptedEngine(A_GRAPH_ERROR)
+    api.ollama = FakeOllama(installed=["nomic-embed-text"])
+
+    with api.serving(api.settings(answer_model="qwen3:4b")) as client:
+        client.post("/api/answers", json=QUESTION)
+
+    asked = api.ollama.check.asked
+    assert asked == [
+        ("deepseek-r1:7b", "nomic-embed-text", "qwen3:4b")
+    ]  # one check, for every model a question needs
+    assert (
+        len(api.ollama.requests) == 2
+    )  # which went to the network twice: version, then tags
+
+
+def test_a_graph_failure_is_the_graphs_when_ollama_has_every_model(api):
+    api.engine = ScriptedEngine(A_GRAPH_ERROR)
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": GRAPHS}
+    assert "marker" not in response.text
+
+
+def test_a_graph_that_did_not_open_is_the_graphs_and_the_engine_is_not_called(api):
+    api.opener.failing = True
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": GRAPHS}
+    assert api.engine.calls == []
+
+
+# ---- One answer at a time ----
+
+
+class HoldingEngine:
+    """An engine that holds each call until the test lets it go, and counts how many it held at once."""
+
+    def __init__(self) -> None:
+        self.entered = Event()  # set once a call is inside
+        self.release = Event()  # the test sets it to let the calls through
+        self.calls = 0
+        self.held = 0
+        self.most_held = 0
+
+    async def __call__(self, question: str, graph, settings) -> Answer:
+        self.calls += 1
+        self.held += 1
+        self.most_held = max(self.most_held, self.held)
+        self.entered.set()
+        give_up = time.monotonic() + 10  # a failing test must not hang
+        while not self.release.is_set() and time.monotonic() < give_up:
+            await asyncio.sleep(0.01)
+        self.held -= 1
+        return AN_ANSWER
+
+
+def test_a_second_question_waits_for_the_one_being_answered(api):
+    engine = HoldingEngine()
+    api.engine = engine
+
+    with api.serving() as client, ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(client.post, "/api/answers", json=QUESTION)
+        assert engine.entered.wait(5)  # the first question is inside the engine
+
+        second = pool.submit(client.post, "/api/answers", json=QUESTION)
+        deadline = time.monotonic() + 0.5
+        while engine.calls < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert engine.calls == 1  # the second is still waiting
+        assert not second.done()
+
+        engine.release.set()
+        assert first.result(timeout=5).status_code == 200
+        assert second.result(timeout=5).status_code == 200
+
+    assert engine.calls == 2
+    assert engine.most_held == 1
+
+
+def test_the_engine_is_free_again_after_a_failure(api):
+    calls: list[str] = []
+
+    async def fails_once(question: str, graph, settings) -> Answer:
+        calls.append(question)
+        if len(calls) == 1:
+            raise RuntimeError("marker")
+        return AN_ANSWER
+
+    api.engine = fails_once
+
+    with api.serving() as client:
+        first = client.post("/api/answers", json=QUESTION)
+        second = client.post("/api/answers", json=QUESTION)
+
+    assert first.status_code == 500
+    assert second.status_code == 200
+    assert len(calls) == 2

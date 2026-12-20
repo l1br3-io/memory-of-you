@@ -8,7 +8,7 @@ from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -17,12 +17,15 @@ from starlette.exceptions import HTTPException
 
 from memory_of_you import __version__
 from memory_of_you.api.errors import (
+    ANSWER_TIMEOUT_MESSAGE,
+    GRAPH_UNAVAILABLE_MESSAGE,
     UNSUPPORTED_MEDIA_TYPE_MESSAGE,
     ApiError,
     ErrorBoundary,
     invalid_request,
     not_found_or_wrong_method,
     raised_by_us,
+    sorted_by_ollama,
 )
 from memory_of_you.api.schemas import (
     Answered,
@@ -35,7 +38,7 @@ from memory_of_you.api.schemas import (
     refused,
 )
 from memory_of_you.api.settings import ApiSettings
-from memory_of_you.ask import Answer, AskSettings, answer
+from memory_of_you.ask import Answer, AskSettings, AskTimeout, answer
 from memory_of_you.graph import (
     Graph,
     GraphError,
@@ -57,9 +60,13 @@ type Check = Callable[[AppSettings, Sequence[str]], OllamaStatus]
 
 @dataclass(slots=True)
 class _Running:
-    """What the lifespan holds while the app runs: the graph, once it is open."""
+    """What the lifespan holds while the app runs: the graph, once it is open, and the lock that keeps answers one at a time.
+
+    The lock belongs to the loop that serves the app, so one app is served on one loop.
+    """
 
     graph: Graph | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 def requested_models(settings: ApiSettings) -> tuple[str, ...]:
@@ -83,6 +90,29 @@ async def ollama_status(settings: ApiSettings, check: Check) -> OllamaStatus:
 async def graph_health(graph: Graph | None) -> GraphHealth | None:
     """The graph's own health report; None for a graph that did not open."""
     return None if graph is None else await graph.health()
+
+
+async def ask(
+    question: str,
+    running: _Running,
+    settings: ApiSettings,
+    engine: Engine,
+    check: Check,
+) -> Answer:
+    """Put one question to the engine, one at a time.
+
+    A failure the engine names comes back as the `ApiError` that says which:
+    a timeout, or a graph failure sorted by what Ollama serves now.
+    """
+    if running.graph is None:
+        raise ApiError(503, "GRAPH_UNAVAILABLE", GRAPH_UNAVAILABLE_MESSAGE)
+    try:
+        async with running.lock:
+            return await engine(question, running.graph, settings)
+    except AskTimeout:
+        raise ApiError(504, "ANSWER_TIMEOUT", ANSWER_TIMEOUT_MESSAGE) from None
+    except GraphError:
+        raise sorted_by_ollama(await ollama_status(settings, check)) from None
 
 
 def json_only(request: Request) -> None:
@@ -160,7 +190,7 @@ def create_app(
         request: AnswerRequest, _media_type: None = Depends(json_only)
     ) -> Answered | Refused:
         """Carry a validated question to the engine, and map what it answers to the wire."""
-        result = await engine(request.question, running.graph, settings)
+        result = await ask(request.question, running, settings, engine, check_ollama)
         return refused(result) if result.is_refused else answered(result)
 
     app.include_router(api)
