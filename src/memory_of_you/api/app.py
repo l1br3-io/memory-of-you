@@ -27,6 +27,7 @@ from memory_of_you.api.errors import (
     raised_by_us,
     sorted_by_ollama,
 )
+from memory_of_you.api.frontend import BUILD_COMMAND, mount_built_page
 from memory_of_you.api.middleware import Hardening
 from memory_of_you.api.schemas import (
     Answered,
@@ -143,11 +144,16 @@ def create_app(
     if settings is None:
         settings = ApiSettings()
     running = _Running()
+    # Read by the lifespan at start-up, after the app is built and the page
+    # is looked for, at the end of this function.
+    page_served = False
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         """Ready the process, then open the graph; one that cannot open leaves a server that starts and says so."""
         prepare_process(settings)
+        if settings.web_dist is not None and not page_served:
+            LOGGER.warning('api.startup page=missing build="%s"', BUILD_COMMAND)
         stack = AsyncExitStack()
         try:
             running.graph = await stack.enter_async_context(open_graph(settings))
@@ -198,6 +204,7 @@ def create_app(
         return refused(result) if result.is_refused else answered(result)
 
     app.include_router(api)
+    page_served = mount_built_page(app, settings.web_dist)
     return app
 
 

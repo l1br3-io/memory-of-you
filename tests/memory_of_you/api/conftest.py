@@ -27,6 +27,10 @@ QUESTION = {
     "question": "When did Anna move to Lisbon?"
 }  # a request the endpoint accepts
 UPPER_SNAKE = re.compile(r"[A-Z]+(?:_[A-Z]+)*")
+PAGE = "<!doctype html><title>Memory of You</title><h1>The built page</h1>"
+SCRIPT = "console.log('the built page')"
+DECOY = "<html>a file where an API route is</html>"
+BUILD_404 = "<h1>the build's own 404 page</h1>"
 
 
 def envelope(response) -> dict:
@@ -166,6 +170,8 @@ class Api:
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
+        # Where the settings look for a built page; no build is there until a test makes one.
+        self.build_dir = data_dir / "web-dist"
         self.events: list[str] = []  # what the lifespan did, in order
         self.prepared: list[ApiSettings] = []  # the settings prepare_process was given
         self.opener = GraphOpener(self.events)
@@ -177,9 +183,32 @@ class Api:
         self.events.append("prepare")
         self.prepared.append(settings)
 
+    def build_the_page(self) -> Path:
+        """Put a build where the settings look for one: a page, its script, its own 404 page, and a file where each API route is.
+
+        The files under `api/` and the `404.html` are decoys: an API route must
+        answer where a file of its name is, and a missing path must be the
+        envelope and never a page from the build.
+        """
+        self.build_dir.mkdir()
+        (self.build_dir / "assets").mkdir()
+        (self.build_dir / "api").mkdir()
+        (self.build_dir / "index.html").write_text(PAGE)
+        (self.build_dir / "404.html").write_text(BUILD_404)
+        (self.build_dir / "assets" / "app.js").write_text(SCRIPT)
+        (self.build_dir / "api" / "health").write_text(DECOY)
+        (self.build_dir / "api" / "answers").write_text(DECOY)
+        return self.build_dir
+
     def settings(self, **overrides) -> ApiSettings:
-        """The api settings for this test's data directory, with `overrides` on top."""
-        return ApiSettings(data_dir=self.data_dir, **overrides)
+        """The api settings for this test's data directory, with `overrides` on top.
+
+        The build directory sits under the data directory, where no build is
+        until a test makes one, so no test serves a build that happens to be in
+        the working directory.
+        """
+        values = {"data_dir": self.data_dir, "web_dist": self.build_dir}
+        return ApiSettings(**(values | overrides))
 
     def build(self, settings: ApiSettings | None = None) -> FastAPI:
         """An app on `settings`, wired to this test's doubles."""
