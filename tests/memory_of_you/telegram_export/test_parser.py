@@ -449,6 +449,7 @@ def test_each_entry_becomes_one_message_with_every_field(tmp_path):
             sender_id="user5",
             sender=SENDER_MARKER,
             is_mine=True,
+            text=TEXT_MARKER,
             reply_to=-1000000005,
             edited_at=AT + timedelta(minutes=10),
             forwarded_from="MARKER-forwarded-from",
@@ -529,7 +530,7 @@ def test_an_optional_key_of_another_type_reads_as_absent(tmp_path):
 
     assert export.owner_id is None
     assert export.chats[0].name is None
-    assert list(export.messages(1)) == [message_of(1, AT)]
+    assert list(export.messages(1)) == [message_of(1, AT, text=TEXT_MARKER)]
 
 
 @pytest.mark.parametrize(
@@ -580,6 +581,7 @@ def test_an_unsupported_entry_with_only_an_id_and_a_type_parses_like_any_other(
         "sender_id": "user5",
         "sender": SENDER_MARKER,
         "is_mine": True,
+        "text": TEXT_MARKER,
     }
     assert list(export.messages(1)) == [
         message_of(1, AT, **sent_by_the_marker),

@@ -12,6 +12,7 @@ from memory_of_you.telegram_export.model import (
     Message,
     MessageKind,
 )
+from memory_of_you.telegram_export.text import render_text
 
 RESULT_FILE = "result.json"
 UNSUPPORTED_TEXT = "[unsupported message type]"
@@ -139,8 +140,7 @@ def _message(
         sender_id=sender_id,
         sender=sender,
         is_mine=_own_message(sender_id, owner_id),
-        # What it says is not read yet.
-        text=UNSUPPORTED_TEXT if kind is MessageKind.UNSUPPORTED else "",
+        text=UNSUPPORTED_TEXT if kind is MessageKind.UNSUPPORTED else render_text(raw),
         reply_to=_integer_or_none(raw, "reply_to_message_id"),
         edited_at=_moment(raw.get("edited_unixtime")),
         forwarded_from=_string(raw, "forwarded_from"),
