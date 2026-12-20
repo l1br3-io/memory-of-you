@@ -1,0 +1,168 @@
+"""Shared fixtures for the api tests: an app wired to the fake graph and a faked Ollama check, served through a TestClient."""
+
+import os
+import time
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from memory_of_you.api import app as app_module
+from memory_of_you.api.app import create_app
+from memory_of_you.api.settings import ApiSettings
+from memory_of_you.ask import Answer
+from memory_of_you.graph import GraphError, GraphHealth, GraphSettings
+from memory_of_you.ollama import check_ollama
+from tests.memory_of_you.fakes.graph import FakeGraph
+
+BASE_URL = "http://127.0.0.1"
+VERSION_PATH = "/api/version"
+TAGS_PATH = "/api/tags"
+
+
+@pytest.fixture(autouse=True)
+def no_moy_variables(monkeypatch):
+    """No MOY_* variable leaks in from the shell."""
+    for name in list(os.environ):
+        if name.startswith("MOY_"):
+            monkeypatch.delenv(name)
+
+
+class Graph(FakeGraph):
+    """The fake graph as the api tests use it: its health answers with `is_open`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.is_open = True
+
+    async def health(self) -> GraphHealth:
+        return GraphHealth(is_open=self.is_open, storage_form=self.storage_form)
+
+
+class GraphOpener:
+    """The graph opener as the app calls it: hands out one fake graph and counts its openings and closings.
+
+    `failing` makes an opening fail the way the real one does for a path that
+    cannot hold a database.
+    """
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events  # the test's timeline, shared with the app
+        self.graph = Graph()
+        self.failing = False
+
+    def __call__(self, settings: GraphSettings):
+        return self._open(settings)
+
+    @asynccontextmanager
+    async def _open(self, settings: GraphSettings) -> AsyncIterator[Graph]:
+        if self.failing:
+            raise GraphError(
+                "GRAPH_OPEN_FAILED",
+                "Opening the graph failed (RuntimeError).",
+                "RuntimeError",
+            )
+        self.events.append("open")
+        try:
+            yield self.graph
+        finally:
+            self.events.append("close")
+
+
+class FakeOllama(httpx.BaseTransport):
+    """The network in place of Ollama, for the real `check_ollama`: answers like a running Ollama with `installed` models, or refuses every call.
+
+    `requests` holds each call it took, and `delay` is how long each one takes.
+    """
+
+    def __init__(
+        self,
+        *,
+        up: bool = True,
+        installed: Sequence[str] = ("deepseek-r1:7b", "nomic-embed-text"),
+        delay: float = 0.0,
+    ) -> None:
+        self.up = up
+        self.installed = tuple(installed)
+        self.delay = delay
+        self.requests: list[httpx.Request] = []
+        self.check = _Checking(self)
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        if self.delay:
+            time.sleep(self.delay)
+        if not self.up:
+            raise httpx.ConnectError("refused", request=request)
+        if request.url.path == VERSION_PATH:
+            return httpx.Response(200, json={"version": "0.12.6"})
+        names = [{"name": name} for name in self.installed]
+        return httpx.Response(200, json={"models": names})
+
+
+class _Checking:
+    """`check_ollama` bound to one `FakeOllama`; `asked` holds the models of each call."""
+
+    def __init__(self, transport: FakeOllama) -> None:
+        self._transport = transport
+        self.asked: list[tuple[str, ...]] = []
+
+    def __call__(self, settings, models: Sequence[str] = ()):
+        self.asked.append(tuple(models))
+        return check_ollama(settings, models, transport=self._transport)
+
+
+async def no_engine(question: str, graph: Graph, settings: ApiSettings) -> Answer:
+    """The engine of an app no test of this area calls: a call fails that test."""
+    raise AssertionError("the engine was called")
+
+
+class Api:
+    """One app under test: the doubles it is wired to, a builder, and a client served by it."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.events: list[str] = []  # what the lifespan did, in order
+        self.prepared: list[ApiSettings] = []  # the settings prepare_process was given
+        self.opener = GraphOpener(self.events)
+        self.ollama = FakeOllama()
+
+    def prepare(self, settings: ApiSettings) -> None:
+        """Stands in for `prepare_process`: records the call on the timeline."""
+        self.events.append("prepare")
+        self.prepared.append(settings)
+
+    def settings(self, **overrides) -> ApiSettings:
+        """The api settings for this test's data directory, with `overrides` on top."""
+        return ApiSettings(data_dir=self.data_dir, **overrides)
+
+    def build(self, settings: ApiSettings | None = None) -> FastAPI:
+        """An app on `settings`, wired to this test's doubles."""
+        return create_app(
+            settings if settings is not None else self.settings(),
+            open_graph=self.opener,
+            engine=no_engine,
+            check_ollama=self.ollama.check,
+        )
+
+    @contextmanager
+    def serving(self, settings: ApiSettings | None = None) -> Iterator[TestClient]:
+        """An app on `settings`, started, and a client served by it until the block ends."""
+        with TestClient(self.build(settings), base_url=BASE_URL) as client:
+            yield client
+
+
+@pytest.fixture
+def api(tmp_path, monkeypatch) -> Api:
+    """One app under test.
+
+    `prepare_process` is recorded and never run: its logging and its guard
+    stay with a process for good, and the test run is not that process.
+    """
+    api = Api(tmp_path)
+    monkeypatch.setattr(app_module, "prepare_process", api.prepare)
+    return api

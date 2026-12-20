@@ -1,0 +1,203 @@
+"""Tests for memory_of_you.api.app: the app factory, its lifespan, and a health check that reports each dependency."""
+
+import time
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from memory_of_you import __version__
+from memory_of_you.api.app import app, create_app
+from memory_of_you.api.settings import ApiSettings
+from tests.memory_of_you.api.conftest import BASE_URL, FakeOllama
+
+BOTH_MODELS = ["deepseek-r1:7b", "nomic-embed-text"]
+
+
+def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "OK",
+        "version": __version__,
+        "ollama": {"state": "REACHABLE", "missingModels": []},
+        "graph": {"state": "READY", "storageForm": "file"},
+    }
+
+
+def test_health_asks_ollama_for_the_two_models_the_graph_needs(api):
+    with api.serving() as client:
+        client.get("/api/health")
+
+    assert api.ollama.check.asked == [("deepseek-r1:7b", "nomic-embed-text")]
+
+
+def test_health_asks_ollama_for_the_answer_model_too_when_one_is_set(api):
+    settings = api.settings(answer_model="qwen3:4b")
+
+    with api.serving(settings) as client:
+        response = client.get("/api/health")
+
+    assert api.ollama.check.asked == [
+        ("deepseek-r1:7b", "nomic-embed-text", "qwen3:4b")
+    ]
+    assert response.json()["ollama"] == {
+        "state": "MISSING_MODELS",
+        "missingModels": ["qwen3:4b"],
+    }
+
+
+def test_health_is_degraded_and_names_every_model_when_ollama_does_not_answer(
+    api,
+):
+    api.ollama = FakeOllama(up=False)
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "DEGRADED",
+        "version": __version__,
+        "ollama": {"state": "UNREACHABLE", "missingModels": BOTH_MODELS},
+        "graph": {"state": "READY", "storageForm": "file"},
+    }
+
+
+def test_health_is_degraded_and_names_a_model_that_is_missing(api):
+    api.ollama = FakeOllama(installed=["nomic-embed-text"])
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "DEGRADED"
+    assert response.json()["ollama"] == {
+        "state": "MISSING_MODELS",
+        "missingModels": ["deepseek-r1:7b"],
+    }
+
+
+def test_health_is_degraded_when_the_graph_failed_to_open_and_the_server_starts(
+    api,
+):
+    api.opener.failing = True
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "DEGRADED",
+        "version": __version__,
+        "ollama": {"state": "REACHABLE", "missingModels": []},
+        "graph": {"state": "UNAVAILABLE", "storageForm": None},
+    }
+
+
+def test_health_is_degraded_when_the_open_graph_stopped_answering(api):
+    api.opener.graph.is_open = False
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "DEGRADED"
+    assert response.json()["graph"] == {"state": "UNAVAILABLE", "storageForm": "file"}
+
+
+def test_health_returns_no_filesystem_path(api):
+    settings = api.settings(graph_path=api.data_dir / "secret-graph.rl")
+
+    with api.serving(settings) as client:
+        response = client.get("/api/health")
+
+    body = response.text
+    assert str(api.data_dir) not in body
+    assert "secret-graph" not in body
+    assert "/" not in body
+
+
+def test_health_answers_within_its_timeout_while_the_ollama_check_hangs(api):
+    api.ollama = FakeOllama(delay=0.3)
+
+    with api.serving(api.settings(health_timeout_seconds=0.05)) as client:
+        started = time.perf_counter()
+        response = client.get("/api/health")
+        elapsed = time.perf_counter() - started
+
+    assert response.status_code == 200
+    assert response.json()["ollama"] == {
+        "state": "UNREACHABLE",
+        "missingModels": BOTH_MODELS,
+    }
+    assert elapsed < 0.3
+
+
+# ---- Lifespan ----
+
+
+def test_the_lifespan_prepares_the_process_opens_the_graph_and_closes_it_on_shutdown(
+    api,
+):
+    settings = api.settings()
+
+    with api.serving(settings) as client:
+        client.get("/api/health")
+        assert api.events == ["prepare", "open"]
+
+    assert api.events == ["prepare", "open", "close"]
+    assert api.prepared == [settings]
+
+
+def test_the_lifespan_shuts_down_cleanly_when_the_graph_failed_to_open(api):
+    api.opener.failing = True
+
+    with api.serving() as client:
+        client.get("/api/health")
+
+    assert api.events == ["prepare"]
+
+
+# ---- Settings ----
+
+
+def test_the_api_settings_default_to_the_contract():
+    settings = ApiSettings()
+
+    assert settings.web_dist == Path("web/dist")
+    assert settings.health_timeout_seconds == 2.0
+    assert settings.allowed_hosts == ("127.0.0.1", "localhost", "::1")
+
+
+def test_allowed_hosts_come_from_the_environment(monkeypatch):
+    monkeypatch.setenv("MOY_ALLOWED_HOSTS", '["localhost"]')
+
+    assert ApiSettings().allowed_hosts == ("localhost",)
+
+
+# ---- What just serve imports ----
+
+
+def test_just_serve_imports_an_app_built_by_the_factory():
+    assert isinstance(app, FastAPI)
+    assert create_app() is not app
+    assert [route.path for route in app.routes] == ["/api/health"]
+
+
+# ---- The assumption under the host check's tests ----
+
+
+def test_the_test_client_sends_the_local_host_for_the_local_base_url():
+    def host(request):
+        return JSONResponse({"host": request.headers["host"]})
+
+    echo = Starlette(routes=[Route("/", host)])
+
+    with TestClient(echo, base_url=BASE_URL) as client:
+        assert client.get("/").json() == {"host": "127.0.0.1"}
