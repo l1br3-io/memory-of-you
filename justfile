@@ -73,6 +73,25 @@ fmt *args='':
 sync:
     just quietly "uv sync"
 
+# Web UI in web/. Install always disables dependency scripts.
+web-install:
+    just quietly "cd web && npm ci --ignore-scripts"
+
+web-dev:
+    cd web && npm run dev
+
+web-test *args='':
+    just quietly "cd web && npm run test -- {{args}}"
+
+web-lint:
+    just quietly "cd web && npm run lint"
+
+web-build:
+    just quietly "cd web && npm run build"
+
+# The web module's gate: install, lint, test, build.
+web-check: web-install web-lint web-test web-build
+
 # Import a Telegram Desktop export (a folder holding result.json).
 ingest *args:
     uv run moy-ingest {{args}}
