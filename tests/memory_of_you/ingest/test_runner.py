@@ -1,23 +1,43 @@
-"""Tests for memory_of_you.ingest.runner: one export, parsed, planned and reported; a dry run writes nothing."""
+"""Tests for memory_of_you.ingest.runner: one export, parsed, planned and reported; a dry run writes nothing, a real run writes one episode at a time."""
 
 import asyncio
 import os
+import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from memory_of_you.graph import EpisodeInput, EpisodeRecord, GraphError
 from memory_of_you.ingest import (
     ChatProgress,
+    IngestError,
     IngestReport,
     IngestSettings,
+    open_journal,
     run_ingest,
 )
-from memory_of_you.telegram_export import ExportError
+from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
+from memory_of_you.ingest.journal import export_fingerprint
+from memory_of_you.telegram_export import ExportError, load_export
+from tests.memory_of_you.fakes.graph import FakeGraph
 from tests.memory_of_you.telegram_export import fixtures
 
 FIRST = 1709628000  # 2024-03-05T06:40:00Z
 # A port nothing listens on, so a run that needed Ollama would fail here.
 NO_OLLAMA = "http://127.0.0.1:9"
+EPISODE = EpisodeInput(
+    uuid="uuid-1",
+    name="telegram:123#0:1-1",
+    body="the body of one episode",
+    source_description="Telegram chat 123",
+    reference_time=datetime.fromtimestamp(FIRST, UTC),
+)
+# Every episode the journal holds, with its state.
+ROWS = (
+    "SELECT uuid, chat_id, name, start_ordinal, first_id, last_id, message_count,"
+    " body_hash, status, attempts, last_error FROM episodes ORDER BY uuid"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -41,23 +61,107 @@ def burst(count: int, first: int = 1) -> list:
     ]
 
 
-def write_export(tmp_path: Path, chats: list, user_id: int | None = 6013) -> Path:
-    """A synthetic whole-account export under `tmp_path`, with the owner's block unless `user_id` is None."""
-    export_dir = tmp_path / "export"
+def planted(count: int) -> list:
+    """`count` messages a minute apart, the sender's name and the text both markers."""
+    return [
+        fixtures.message(
+            number,
+            str(FIRST + number),
+            fixtures.SENDER_MARKER,
+            "user7",
+            text=fixtures.TEXT_MARKER,
+        )
+        for number in range(1, count + 1)
+    ]
+
+
+def two_chats() -> list:
+    """Two chats: 45 planted messages in the first, so three episodes, and 7 in the second, so one."""
+    return [
+        fixtures.chat(123, fixtures.CHAT_MARKER, "private_supergroup", planted(45)),
+        fixtures.chat(-100, "Notes", "public_channel", planted(7)),
+    ]
+
+
+def write_export(
+    tmp_path: Path, chats: list, user_id: int | None = 6013, folder: str = "export"
+) -> Path:
+    """A synthetic whole-account export under `tmp_path/folder`, with the owner's block unless `user_id` is None."""
+    export_dir = tmp_path / folder
     fixtures.write_document(
         export_dir, fixtures.whole_account_export(chats, user_id=user_id)
     )
     return export_dir
 
 
-def dry_run(export_dir: Path, settings: IngestSettings) -> IngestReport:
+def dry_run(export_dir: Path, settings: IngestSettings, graph=None) -> IngestReport:
     """A dry run over an export, awaited to its end."""
-    return asyncio.run(run_ingest(export_dir, settings, dry_run=True))
+    return asyncio.run(run_ingest(export_dir, settings, graph=graph, dry_run=True))
+
+
+def real_run(export_dir: Path, settings: IngestSettings, graph) -> IngestReport:
+    """A real run over an export into `graph`, awaited to its end."""
+    return asyncio.run(run_ingest(export_dir, settings, graph=graph))
+
+
+def planned_episodes(export_dir: Path, settings: IngestSettings) -> list[EpisodePlan]:
+    """The episodes a run of this export plans, in chat order."""
+    export = load_export(export_dir)
+    return [
+        plan
+        for chat in export.chats
+        for plan in plan_chat(chat, export.messages(chat.id), settings)
+    ]
+
+
+def read(journal_file: Path, sql: str) -> list[tuple]:
+    """What a second connection reads from a journal file."""
+    reader = sqlite3.connect(journal_file)
+    try:
+        return reader.execute(sql).fetchall()
+    finally:
+        reader.close()
+
+
+def first_message_only(chat, messages, settings) -> list[EpisodePlan]:
+    """`plan_chat` as a broken plan would behave: every message after the first is lost."""
+    return plan_chat(chat, messages[:1], settings)
 
 
 def everything_under(folder: Path) -> list[str]:
     """Every path under a folder, so a run can be shown to have added none."""
     return sorted(str(path.relative_to(folder)) for path in folder.rglob("*"))
+
+
+class NoGraph:
+    """Stands where a graph would be passed: any call on it fails the test."""
+
+    def __getattr__(self, name: str) -> None:
+        raise AssertionError(f"a run that must not use the graph called {name}")
+
+
+class WatchedGraph(FakeGraph):
+    """The fake with a look at the journal in the middle of every call."""
+
+    def __init__(self, journal_file: Path) -> None:
+        super().__init__()
+        self._journal_file = journal_file
+        self.seen: list[tuple[str, ...]] = []
+
+    async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord:
+        self.seen.append(
+            tuple(
+                status
+                for (status,) in read(
+                    self._journal_file,
+                    "SELECT status FROM episodes ORDER BY start_ordinal",
+                )
+            )
+        )
+        return await super().add_episode(episode)
+
+
+# ---- A dry run ----
 
 
 def test_a_dry_run_reports_one_chat_progress_per_chat(tmp_path):
@@ -129,6 +233,15 @@ def test_a_dry_run_needs_no_ollama(tmp_path):
     assert report.chats == (ChatProgress(123, "private_supergroup", 3, 1, 0, 0),)
 
 
+def test_a_dry_run_makes_no_call_on_a_graph_it_is_given(tmp_path):
+    export_dir = write_export(tmp_path, two_chats())
+
+    report = dry_run(export_dir, settings_in(tmp_path / "data"), graph=NoGraph())
+
+    assert report.was_dry_run is True
+    assert not (tmp_path / "data").exists()
+
+
 @pytest.mark.parametrize(
     ("how", "code"),
     [
@@ -152,3 +265,162 @@ def test_an_unreadable_export_raises_the_parser_s_export_error_unchanged(
     assert type(raised.value) is ExportError
     assert raised.value.code == code
     assert not (tmp_path / "data").exists()
+
+
+# ---- A real run ----
+
+
+def test_a_full_run_ends_reconciled_with_one_done_row_per_planned_episode(tmp_path):
+    export_dir = write_export(tmp_path, two_chats())
+    data = tmp_path / "data"
+    settings = settings_in(data)
+
+    report = real_run(export_dir, settings, FakeGraph())
+
+    assert report.chats == (
+        ChatProgress(123, "private_supergroup", 45, 3, 3, 0),
+        ChatProgress(-100, "public_channel", 7, 1, 1, 0),
+    )
+    assert report.was_dry_run is False
+    assert report.is_reconciled is True
+    assert report.ingested_messages() == 52
+    assert (report.episodes_done, report.episodes_failed) == (4, 0)
+    assert report.storage_form == "file"
+    assert read(data / "ingest.db", ROWS) == sorted(
+        [
+            (
+                plan.uuid,
+                plan.chat_id,
+                plan.name,
+                plan.start_ordinal,
+                plan.first_id,
+                plan.last_id,
+                plan.message_count,
+                plan.body_hash,
+                "done",
+                0,
+                None,
+            )
+            for plan in planned_episodes(export_dir, settings)
+        ],
+        key=lambda row: row[0],
+    )
+
+
+def test_every_planned_episode_is_sent_as_planned_in_chat_order(tmp_path):
+    export_dir = write_export(tmp_path, two_chats())
+    settings = settings_in(tmp_path / "data")
+    graph = FakeGraph()
+
+    real_run(export_dir, settings, graph)
+
+    assert graph.calls == [
+        EpisodeInput(
+            plan.uuid,
+            plan.name,
+            plan.body,
+            plan.source_description,
+            plan.reference_time,
+        )
+        for plan in planned_episodes(export_dir, settings)
+    ]
+
+
+def test_episodes_go_one_at_a_time_and_each_is_marked_done_only_after_the_graph_returns(
+    tmp_path,
+):
+    data = tmp_path / "data"
+    export_dir = write_export(
+        tmp_path,
+        [fixtures.chat(123, fixtures.CHAT_MARKER, "private_supergroup", planted(45))],
+    )
+    graph = WatchedGraph(data / "ingest.db")
+
+    report = real_run(export_dir, settings_in(data), graph)
+
+    assert graph.seen == [
+        ("pending", "pending", "pending"),
+        ("done", "pending", "pending"),
+        ("done", "done", "pending"),
+    ]
+    assert report.is_reconciled is True
+
+
+def test_a_plan_that_loses_a_parsed_message_is_refused_before_anything_is_written(
+    tmp_path, monkeypatch
+):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, two_chats())
+    monkeypatch.setattr("memory_of_you.ingest.runner.plan_chat", first_message_only)
+
+    with pytest.raises(IngestError) as refused:
+        real_run(export_dir, settings_in(data), NoGraph())
+
+    assert refused.value.code == "PLAN_UNRECONCILED"
+    assert refused.value.hint == "Chat 123: the plan holds 1 of 45 messages"
+    assert not data.exists()
+
+
+def test_a_journal_of_another_export_is_refused_before_any_graph_call(tmp_path):
+    data = tmp_path / "data"
+    settings = settings_in(data)
+    other_dir = write_export(
+        tmp_path,
+        [fixtures.chat(321, "Elsewhere", "private_chat", burst(3))],
+        folder="other",
+    )
+    with open_journal(settings, export_fingerprint(other_dir, load_export(other_dir))):
+        pass
+
+    with pytest.raises(IngestError) as refused:
+        real_run(write_export(tmp_path, two_chats()), settings, NoGraph())
+
+    assert refused.value.code == "EXPORT_CHANGED"
+    assert str(settings.journal_file) in refused.value.hint
+    assert str(settings.graph_file) in refused.value.hint
+
+
+def test_a_real_run_without_a_graph_is_refused_before_anything_is_written(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, two_chats())
+
+    with pytest.raises(ValueError, match="open graph"):
+        asyncio.run(run_ingest(export_dir, settings_in(data)))
+
+    assert not data.exists()
+
+
+def test_a_real_run_reports_the_storage_form_the_graph_reports(tmp_path):
+    export_dir = write_export(tmp_path, two_chats())
+    graph = FakeGraph()
+    graph.storage_form = "directory"
+
+    report = real_run(export_dir, settings_in(tmp_path / "data"), graph)
+
+    assert report.storage_form == "directory"
+
+
+# ---- The fake graph ----
+
+
+def test_the_fake_fails_an_episode_on_demand_and_keeps_the_call():
+    graph = FakeGraph()
+    graph.failing.add(EPISODE.uuid)
+
+    with pytest.raises(GraphError) as failed:
+        asyncio.run(graph.add_episode(EPISODE))
+
+    assert failed.value.code == "GRAPH_WRITE_FAILED"
+    assert graph.calls == [EPISODE]
+
+
+def test_the_fake_raises_on_one_call_on_demand():
+    graph = FakeGraph()
+    graph.raise_at = 2
+
+    asyncio.run(graph.add_episode(EPISODE))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(graph.add_episode(EPISODE))
+    asyncio.run(graph.add_episode(EPISODE))
+
+    assert graph.calls == [EPISODE, EPISODE, EPISODE]

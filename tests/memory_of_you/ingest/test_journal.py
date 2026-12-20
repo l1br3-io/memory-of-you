@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -313,6 +314,31 @@ def test_done_and_failed_counts_are_queries_over_episodes(tmp_path):
         assert journal.counts(123) == (2, 1)
         assert journal.counts(-100) == (0, 0)
         assert journal.counts(999) == (0, 0)
+
+
+# ---- Marking done ----
+
+
+def test_an_episode_marked_done_is_done_and_its_messages_count_under_its_chat(tmp_path):
+    journal_file = tmp_path / "ingest.db"
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_episodes(
+            [plan(1), replace(plan(2), message_count=20), plan(10, chat_id=-100)]
+        )
+        assert journal.done_messages() == {}
+
+        journal.mark_done("uuid-2")
+        journal.mark_done("uuid-10")
+
+        assert journal.counts(123) == (1, 0)
+        assert journal.counts(-100) == (1, 0)
+        assert journal.done_messages() == {123: 20, -100: 1}
+
+    assert rows(journal_file, "SELECT uuid, status FROM episodes ORDER BY uuid") == [
+        ("uuid-1", "pending"),
+        ("uuid-10", "done"),
+        ("uuid-2", "done"),
+    ]
 
 
 # ---- A journal that cannot be used ----

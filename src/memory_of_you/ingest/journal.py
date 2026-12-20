@@ -99,6 +99,25 @@ class Journal:
                 ],
             )
 
+    def mark_done(self, uuid: str) -> None:
+        """One episode marked done: every message of it is in the graph."""
+        with self._writing():
+            self._connection.execute(
+                "UPDATE episodes SET status = 'done', updated_at = ? WHERE uuid = ?",
+                (_now(), uuid),
+            )
+
+    def done_messages(self) -> dict[int, int]:
+        """For each chat, how many parsed messages sit in its done episodes, counted from `episodes` each time."""
+        try:
+            found = self._connection.execute(
+                "SELECT chat_id, SUM(message_count) FROM episodes"
+                " WHERE status = 'done' GROUP BY chat_id"
+            ).fetchall()
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
+        return dict(found)
+
     def counts(self, chat_id: int) -> tuple[int, int]:
         """How many of a chat's episodes are done, and how many failed, counted from `episodes` each time."""
         try:

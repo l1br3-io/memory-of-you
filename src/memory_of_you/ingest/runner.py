@@ -4,7 +4,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from memory_of_you.graph import EpisodeInput, Graph, GraphHealth
 from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
+from memory_of_you.ingest.journal import (
+    IngestError,
+    Journal,
+    export_fingerprint,
+    open_journal,
+)
 from memory_of_you.ingest.settings import IngestSettings
 from memory_of_you.telegram_export import Chat, Export, load_export
 
@@ -37,14 +44,24 @@ class IngestReport:
 
 
 async def run_ingest(
-    export_dir: Path, settings: IngestSettings, *, dry_run: bool = False
+    export_dir: Path,
+    settings: IngestSettings,
+    *,
+    graph: Graph | None = None,
+    dry_run: bool = False,
 ) -> IngestReport:
-    """One run over an export: every chat parsed and planned, then on a real run written; a dry run reports and writes nothing."""
+    """One run over an export: every chat parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph."""
+    if not dry_run and graph is None:
+        raise ValueError("A real run needs an open graph, given to it by its caller")
     export = load_export(export_dir)
     planned = _plan(export, settings)
-    if not dry_run:
-        raise NotImplementedError("A real run is built with the graph")
-    return _dry_report(export, planned)
+    if dry_run:
+        return _dry_report(export, planned)
+    _check_plan(export, planned)
+    with open_journal(settings, export_fingerprint(export_dir, export)) as journal:
+        _record(journal, export, planned)
+        await _write(planned, journal, graph)
+        return _real_report(export, planned, journal, await graph.health())
 
 
 def _plan(
@@ -55,6 +72,54 @@ def _plan(
         (chat, plan_chat(chat, export.messages(chat.id), settings))
         for chat in export.chats
     ]
+
+
+def _check_plan(
+    export: Export, planned: Sequence[tuple[Chat, list[EpisodePlan]]]
+) -> None:
+    """Refuse a plan that does not hold every message parsed from its chat, before anything is written."""
+    for chat, plans in planned:
+        parsed = len(export.messages(chat.id))
+        held = sum(plan.message_count for plan in plans)
+        if held != parsed:
+            raise IngestError(
+                "PLAN_UNRECONCILED",
+                "The plan does not account for every parsed message",
+                f"Chat {chat.id}: the plan holds {held} of {parsed} messages",
+            )
+
+
+def _record(
+    journal: Journal,
+    export: Export,
+    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+) -> None:
+    """Every chat and every planned episode brought into the journal, which leaves an episode it already holds as it was."""
+    for chat, plans in planned:
+        journal.record_chat(chat, len(export.messages(chat.id)), len(plans))
+        journal.record_episodes(plans)
+
+
+async def _write(
+    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+    journal: Journal,
+    graph: Graph,
+) -> None:
+    """Every planned episode sent one at a time, in chat order, and each marked done once the graph has taken it."""
+    for _, plans in planned:
+        for plan in plans:
+            await graph.add_episode(_episode(plan))
+            journal.mark_done(plan.uuid)
+
+
+def _episode(plan: EpisodePlan) -> EpisodeInput:
+    return EpisodeInput(
+        plan.uuid,
+        plan.name,
+        plan.body,
+        plan.source_description,
+        plan.reference_time,
+    )
 
 
 def _dry_report(
@@ -80,4 +145,34 @@ def _dry_report(
         owner_known=export.owner_id is not None,
         was_dry_run=True,
         _done_messages=0,
+    )
+
+
+def _real_report(
+    export: Export,
+    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+    journal: Journal,
+    health: GraphHealth,
+) -> IngestReport:
+    """What a real run reports, read from the journal: each chat's done and failed episodes, and whether every parsed message sits in a done episode."""
+    done_messages = journal.done_messages()
+    ingested = sum(done_messages.values())
+    chats: list[ChatProgress] = []
+    reconciled = ingested == export.message_count()
+    for chat, plans in planned:
+        parsed = len(export.messages(chat.id))
+        done, failed = journal.counts(chat.id)
+        chats.append(
+            ChatProgress(chat.id, chat.kind.value, parsed, len(plans), done, failed)
+        )
+        reconciled = reconciled and done_messages.get(chat.id, 0) == parsed
+    return IngestReport(
+        chats=tuple(chats),
+        episodes_done=sum(progress.episodes_done for progress in chats),
+        episodes_failed=sum(progress.episodes_failed for progress in chats),
+        is_reconciled=reconciled,
+        storage_form=health.storage_form,
+        owner_known=export.owner_id is not None,
+        was_dry_run=False,
+        _done_messages=ingested,
     )
