@@ -36,24 +36,26 @@ check:
     just quietly "uv run ruff check src tests"
     just quietly "uv run pytest -q"
 
-# The tests of what a task touched, and nothing wider. `just test
-# src/memory_of_you/connectors/whatsapp.py` filters pytest to that module
-# (the path's last segments become the node id filter); a plain word goes to
-# pytest as a substring filter; no argument runs the whole suite.
+# The tests of what a task touched, and nothing wider. A path under src/
+# selects its module through --filter (src/memory_of_you/settings.py runs the
+# settings tests only; several are OR-ed). A path under tests/, file or
+# directory, runs as given. A plain word goes to pytest as a substring filter.
+# No argument runs the whole suite.
 test *args='':
     #!/usr/bin/env bash
     set -euo pipefail
     filter=""
     for a in {{args}}; do
         case "$a" in
-            *.py)
-                # tests/test_whatsapp.py -> tests/test_whatsapp.py (run as node id)
-                # src/memory_of_you/... -> --filter substring on module path
-                if [[ "$a" == tests/* ]]; then filter="$a"; else
-                    mod=$(printf '%s' "$a" | sed -e 's#^src/##' -e 's#\.py$##' -e 's#/#.#g')
-                    filter="--filter $mod"
-                fi ;;
-            *) filter="$a" ;;
+            src/*.py)
+                # src/memory_of_you/a/b.py becomes --filter memory_of_you.a.b
+                # (several are OR-ed).
+                mod=$(printf '%s' "$a" | sed -e 's#^src/##' -e 's#\.py$##' -e 's#/#.#g')
+                filter="$filter --filter $mod" ;;
+            */*)
+                # tests/test_x.py and tests/memory_of_you/x run as given.
+                filter="$filter $a" ;;
+            *) filter="$filter -k $a" ;;
         esac
     done
     exec uv run pytest -q $filter
