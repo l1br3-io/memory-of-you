@@ -10,8 +10,9 @@ export type Status =
 interface StatusBannerProps {
   // Nothing is shown without one.
   status: Status | null
-  // Called by the Retry button of a dependency that is down. There is no
-  // button without it.
+  // Called by the Retry button of a banner that can be retried: a dependency
+  // that is down, or a health check that failed. There is no button without
+  // it, and none on a failed question.
   onRetry?: () => void
 }
 
@@ -22,6 +23,14 @@ const TIMEOUT_COPY = 'The model took too long. Try a shorter question.'
 const UNKNOWN_COPY = 'Something went wrong. Try again.'
 const OLLAMA_COPY = 'Ollama is not running or a model is missing.'
 const GRAPH_COPY = 'The memory graph could not be opened.'
+
+function RetryButton({ onRetry }: { onRetry: () => void }) {
+  return (
+    <button type="button" className="button-secondary" onClick={() => onRetry()}>
+      Retry
+    </button>
+  )
+}
 
 // The page's line, and the server's message where the table puts one beside
 // it.
@@ -53,13 +62,14 @@ function linesOf(health: Degraded): string[] {
   return lines
 }
 
-function FailureBanner({ failure }: { failure: Failure }) {
+function FailureBanner({ failure, onRetry }: { failure: Failure; onRetry?: () => void }) {
   if (failure.kind === 'network') {
     return (
       <div className="status-banner status-error" role="alert">
         <p>
           Cannot reach the backend. Is <code>just serve</code> running?
         </p>
+        {onRetry !== undefined && <RetryButton onRetry={onRetry} />}
       </div>
     )
   }
@@ -73,6 +83,7 @@ function FailureBanner({ failure }: { failure: Failure }) {
     <div className="status-banner status-error" role="alert">
       <p>{line}</p>
       {detail !== null && <p className="status-detail">{detail}</p>}
+      {onRetry !== undefined && <RetryButton onRetry={onRetry} />}
     </div>
   )
 }
@@ -92,14 +103,10 @@ export function StatusBanner({ status, onRetry }: StatusBannerProps) {
         {lines.map((line) => (
           <p key={line}>{line}</p>
         ))}
-        {onRetry !== undefined && (
-          <button type="button" className="button-secondary" onClick={() => onRetry()}>
-            Retry
-          </button>
-        )}
+        {onRetry !== undefined && <RetryButton onRetry={onRetry} />}
       </div>
     )
   }
 
-  return <FailureBanner failure={status.failure} />
+  return <FailureBanner failure={status.failure} onRetry={onRetry} />
 }

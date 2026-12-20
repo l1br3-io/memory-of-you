@@ -4,6 +4,15 @@ import { defineConfig } from 'vitest/config'
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [react()],
+  // In development Vite serves the page and FastAPI the API, each on its own
+  // port. The page asks only its own origin, so this is what carries a
+  // question across. changeOrigin makes the Host header the API's own, which
+  // the API insists on.
+  server: {
+    proxy: {
+      '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+    },
+  },
   test: {
     environment: 'jsdom',
     globals: true,

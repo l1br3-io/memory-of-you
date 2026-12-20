@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import type { Degraded, Failure } from '../types'
-import { StatusBanner } from './StatusBanner'
+import { StatusBanner, type Status } from './StatusBanner'
 
 const TIMEOUT_COPY = 'The model took too long. Try a shorter question.'
 const UNKNOWN_COPY = 'Something went wrong. Try again.'
@@ -118,6 +118,23 @@ describe('a failed question', () => {
 
     expect(screen.getByText('<script>alert(1)</script>')).toBeVisible()
     expect(document.querySelector('script')).toBeNull()
+  })
+
+  // The banner of a health check that failed carries the same Retry button
+  // the page gives the banner of a dependency that is down.
+  test('a failed status offers Retry only when the page hands it over', () => {
+    const onRetry = vi.fn()
+    const status: Status = { kind: 'failed', failure: { kind: 'network' } }
+    const { unmount } = render(<StatusBanner status={status} onRetry={onRetry} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+
+    expect(onRetry).toHaveBeenCalledExactlyOnceWith()
+    unmount()
+
+    render(<StatusBanner status={status} />)
+
+    expect(screen.getByRole('alert')).toHaveTextContent('Cannot reach the backend. Is just serve running?')
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
   })
 })
 
