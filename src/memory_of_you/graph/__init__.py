@@ -2,6 +2,7 @@
 
 from memory_of_you.graph.settings import GraphSettings
 from memory_of_you.graph.wrapper import (
+    EpisodeInput,
     EpisodeRecord,
     Graph,
     GraphError,
@@ -10,6 +11,7 @@ from memory_of_you.graph.wrapper import (
 )
 
 __all__ = [
+    "EpisodeInput",
     "EpisodeRecord",
     "Graph",
     "GraphError",

@@ -1,6 +1,6 @@
 """The graph as the rest of the project sees it. Graphiti stays behind this module."""
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,7 +9,7 @@ from typing import Protocol
 
 from graphiti_core import Graphiti
 from graphiti_core.driver.relate_driver import RelateDriver
-from graphiti_core.nodes import EpisodicNode
+from graphiti_core.nodes import EpisodeType, EpisodicNode
 
 from memory_of_you.errors import MoyError
 from memory_of_you.graph.client import build_graph
@@ -24,6 +24,15 @@ NONE = "none"
 class GraphHealth:
     is_open: bool
     storage_form: str  # "file", "directory" or "none"
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeInput:
+    uuid: str  # deterministic, computed by ingest
+    name: str
+    body: str
+    source_description: str
+    reference_time: datetime  # timezone-aware UTC
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +52,8 @@ class GraphError(MoyError):
 
 
 class Graph(Protocol):
+    async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord: ...
+
     async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]: ...
 
     async def search_episodes(self, query: str) -> list[EpisodeRecord]: ...
@@ -63,6 +74,23 @@ class EmbeddedGraph:
         self._storage_form = _storage_form(settings.graph_file)
         self._group_id = settings.group_id
         self._episode_limit = settings.episode_limit
+
+    async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord:
+        """Store an episode as ingest computed it, and return what Graphiti kept of it."""
+        results = await _attempt(
+            self._graphiti.add_episode(
+                name=episode.name,
+                episode_body=episode.body,
+                source_description=episode.source_description,
+                reference_time=episode.reference_time,
+                source=EpisodeType.message,
+                uuid=episode.uuid,
+                group_id=self._group_id,
+            ),
+            "GRAPH_WRITE_FAILED",
+            "Writing an episode",
+        )
+        return _record(results.episode)
 
     async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]:
         """Return the episodes that exist, in the order asked; unknown uuids are absent."""
@@ -94,6 +122,27 @@ class EmbeddedGraph:
         await self._graphiti.close()
 
 
+async def _attempt[T](call: Awaitable[T], code: str, operation: str) -> T:
+    """Await the call; a failure becomes the typed error for that operation."""
+    try:
+        return await call
+    except Exception as error:  # noqa: BLE001
+        failure = _failure(code, operation, error)
+    # Raised outside the except block, so the library's exception is not chained
+    # to ours and its text travels nowhere.
+    raise failure
+
+
+def _failure(code: str, operation: str, error: Exception, hint: str = "") -> GraphError:
+    """The error for a failed operation, named by the exception's class and nothing else."""
+    return GraphError(
+        code,
+        f"{operation} failed ({type(error).__name__}).",
+        type(error).__name__,
+        hint,
+    )
+
+
 def _record(node: EpisodicNode) -> EpisodeRecord:
     return EpisodeRecord(node.uuid, node.name, node.content, node.valid_at)
 
@@ -121,10 +170,10 @@ async def open_graph(settings: GraphSettings) -> AsyncIterator[Graph]:
         await graphiti.build_indices_and_constraints()
         failure = None
     except Exception as error:  # noqa: BLE001
-        failure = GraphError(
+        failure = _failure(
             "GRAPH_OPEN_FAILED",
-            f"Opening the graph failed ({type(error).__name__}).",
-            type(error).__name__,
+            "Opening the graph",
+            error,
             "Check that this user can write where the graph lives, and that nothing else stands in its place.",
         )
         with suppress(Exception):
