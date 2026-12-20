@@ -18,6 +18,10 @@ SYSTEM_TEXT = (
 )
 
 
+# One blank line between two episodes in the user message.
+BLOCK_SEPARATOR = "\n\n"
+
+
 class CitationRef(BaseModel):
     chat_id: int
     message_id: int
@@ -31,4 +35,4 @@ class AnswerDraft(BaseModel):
 
 def user_message(bodies: Sequence[str], question: str) -> str:
     """The episode bodies in the order given, then the question."""
-    return "\n\n".join([*bodies, f"Question: {question}"])
+    return BLOCK_SEPARATOR.join([*bodies, f"Question: {question}"])
