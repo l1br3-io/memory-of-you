@@ -100,9 +100,10 @@ h2 {
   max-width: var(--measure);
 }
 
-/* Model text and quoted messages keep their line breaks, and a long word wraps
-   instead of running past the edge of the page. */
+/* Model text, a refusal and quoted messages keep their line breaks, and a long
+   word wraps instead of running past the edge of the page. */
 .answer-text,
+.refusal-text,
 .source-excerpt {
   margin: 0;
   white-space: pre-wrap;
@@ -140,4 +141,63 @@ h2 {
   font-size: var(--text-14);
   color: var(--color-text-muted);
   overflow-wrap: anywhere;
+}
+
+/* A refusal: the server's text, and a way to try again where one exists. */
+.refusal {
+  display: grid;
+  gap: var(--space-12);
+  justify-items: start;
+  max-width: var(--measure);
+}
+
+/* A second action on the page: bordered, in the text colour. */
+.button-secondary {
+  padding: var(--space-4) var(--space-12);
+  font: inherit;
+  font-weight: var(--weight-semibold);
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+/* The status of a question, and a dependency that is down. Each state says
+   what it is in words; the colour says it again. */
+.status-banner {
+  display: grid;
+  gap: var(--space-8);
+  justify-items: start;
+  max-width: var(--measure);
+  margin: 0;
+}
+
+.status-banner p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.status-pending {
+  color: var(--color-text-muted);
+}
+
+.status-error,
+.status-degraded {
+  padding: var(--space-12) var(--space-16);
+  border: var(--border-width) solid;
+  border-radius: var(--radius-small);
+}
+
+.status-error {
+  color: var(--color-error);
+  background-color: var(--color-error-bg);
+  border-color: var(--color-error);
+}
+
+.status-degraded {
+  color: var(--color-warning);
+  background-color: var(--color-warning-bg);
+  border-color: var(--color-warning);
 }
