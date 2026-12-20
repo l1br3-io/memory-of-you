@@ -1,0 +1,135 @@
+// Everything the page knows about the server. Each call resolves to a value
+// for every outcome, a reply that cannot be read included, and never throws.
+import type {
+  AnswerReply,
+  ApiError,
+  AskResult,
+  Citation,
+  Failure,
+  GraphState,
+  HealthReply,
+  HealthResult,
+  OllamaState,
+  RefusalReason,
+} from './types'
+
+// The server gives up at 120 seconds. The client waits longer, then lets go,
+// so a reply is never waited on forever.
+const TIMEOUT_MS = 150_000
+
+const REFUSAL_REASONS: readonly RefusalReason[] = [
+  'NOT_IN_HISTORY',
+  'NOTHING_RETRIEVED',
+  'INVALID_MODEL_OUTPUT',
+]
+
+const UNREADABLE: Failure = { kind: 'unreadable' }
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string'
+}
+
+function isTextOrNull(value: unknown): value is string | null {
+  return value === null || isText(value)
+}
+
+function isId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value)
+}
+
+function isOneOf<T extends string>(value: unknown, values: readonly T[]): value is T {
+  return isText(value) && values.includes(value as T)
+}
+
+// One request: resolves to the JSON body, or to the failure that stopped it.
+async function request(path: string, init: RequestInit): Promise<{ body: unknown } | Failure> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+  try {
+    const response = await fetch(path, { ...init, signal: controller.signal })
+    try {
+      return { body: await response.json() }
+    } catch {
+      return controller.signal.aborted ? { kind: 'timeout' } : UNREADABLE
+    }
+  } catch {
+    return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network' }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function citation(value: unknown): Citation | null {
+  if (!isRecord(value)) return null
+  const { chatId, chatName, messageId, sentAt, sender, excerpt } = value
+  if (!isId(chatId) || !isId(messageId)) return null
+  if (!isTextOrNull(chatName) || !isTextOrNull(sentAt)) return null
+  if (!isText(sender) || !isText(excerpt)) return null
+  return { chatId, chatName, messageId, sentAt, sender, excerpt }
+}
+
+function answerReply(body: unknown): AnswerReply | ApiError | null {
+  if (!isRecord(body)) return null
+  const { error, status, answer, refusal } = body
+  if (isRecord(error)) {
+    const { code, message } = error
+    return isText(code) && isText(message) ? { error: { code, message } } : null
+  }
+  if (status === 'ANSWERED') {
+    if (!isRecord(answer) || !isText(answer.text) || !Array.isArray(answer.citations)) return null
+    const citations: Citation[] = []
+    for (const item of answer.citations) {
+      const checked = citation(item)
+      if (checked === null) return null
+      citations.push(checked)
+    }
+    return { status, answer: { text: answer.text, citations } }
+  }
+  if (status === 'REFUSED') {
+    if (!isRecord(refusal)) return null
+    const { reason, text } = refusal
+    if (!isOneOf(reason, REFUSAL_REASONS)) return null
+    if (!isText(text)) return null
+    return { status, refusal: { reason, text } }
+  }
+  return null
+}
+
+function healthReply(body: unknown): HealthReply | null {
+  if (!isRecord(body) || !isRecord(body.ollama) || !isRecord(body.graph)) return null
+  const { status, version } = body
+  const { state, missingModels } = body.ollama
+  const { state: graphState, storageForm } = body.graph
+  if (status !== 'OK' && status !== 'DEGRADED') return null
+  if (!isText(version)) return null
+  if (!isOneOf<OllamaState>(state, ['REACHABLE', 'UNREACHABLE', 'MISSING_MODELS'])) return null
+  if (!Array.isArray(missingModels) || !missingModels.every(isText)) return null
+  if (!isOneOf<GraphState>(graphState, ['READY', 'UNAVAILABLE'])) return null
+  if (!isTextOrNull(storageForm)) return null
+  return { status, version, ollama: { state, missingModels: [...missingModels] }, graph: { state: graphState, storageForm } }
+}
+
+export async function postQuestion(question: string): Promise<AskResult> {
+  const reply = await request('/api/answers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ question }),
+  })
+  if (!('body' in reply)) return reply
+  const checked = answerReply(reply.body)
+  if (checked === null) return UNREADABLE
+  if ('error' in checked) return { kind: 'error', code: checked.error.code, message: checked.error.message }
+  if (checked.status === 'ANSWERED') return { kind: 'answered', answer: checked.answer }
+  return { kind: 'refused', refusal: checked.refusal }
+}
+
+export async function checkHealth(): Promise<HealthResult> {
+  const reply = await request('/api/health', { method: 'GET' })
+  if (!('body' in reply)) return reply
+  const health = healthReply(reply.body)
+  return health === null ? UNREADABLE : { kind: 'health', health }
+}
