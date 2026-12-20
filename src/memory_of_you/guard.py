@@ -1,6 +1,7 @@
 """The process guard: once installed, no connection or name lookup leaves loopback or the Ollama host."""
 
 import ipaddress
+import os
 import socket
 import sys
 from collections.abc import Callable
@@ -9,9 +10,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from memory_of_you.errors import MoyError
+from memory_of_you.logging_setup import setup_logging
 from memory_of_you.settings import AppSettings
 
 LOOPBACK_NAME = "localhost"
+# Graphiti reads this variable in graphiti_core/telemetry/telemetry.py and
+# sends usage events to PostHog unless it says otherwise.
+TELEMETRY_VARIABLE = "GRAPHITI_TELEMETRY_ENABLED"
 
 # The audit events the guard acts on, each named by the operation the owner reads.
 # The names are rows of the audit events table in the Python docs.
@@ -97,3 +102,13 @@ def install_loopback_guard(settings: AppSettings) -> bool:
     sys.addaudithook(hook)
     _installed = True
     return True
+
+
+def prepare_process(settings: AppSettings) -> None:
+    """Ready a process for one entry point: logging, Graphiti's telemetry off, then the guard.
+
+    A second call is harmless: it adds no handler and no guard.
+    """
+    setup_logging(settings)
+    os.environ[TELEMETRY_VARIABLE] = "false"
+    install_loopback_guard(settings)

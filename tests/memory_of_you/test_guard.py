@@ -1,6 +1,7 @@
-"""Tests for memory_of_you.guard, the process guard that keeps network use on loopback."""
+"""Tests for memory_of_you.guard, the process guard and the one call that readies a process."""
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -14,19 +15,7 @@ OLLAMA_HOST = "ollama.lan"
 # Run in a child interpreter: an audit hook cannot be removed, so the guard must
 # never be installed in this process. Every scenario here is network-free once
 # the guard is installed; the only address talked to is a loopback listener.
-CHILD = """
-import json
-import socket
-
-from memory_of_you.guard import GuardError, install_loopback_guard
-from memory_of_you.settings import AppSettings
-
-results = {
-    "installed": install_loopback_guard(AppSettings()),
-    "installed_again": install_loopback_guard(AppSettings()),
-}
-
-
+ATTEMPT = """
 def attempt(name, operation):
     try:
         results[name] = {"returned": operation()}
@@ -36,12 +25,9 @@ def attempt(name, operation):
         }
     except Exception as error:
         results[name] = {"unexpected": type(error).__name__}
+"""
 
-
-def lookup_count(host):
-    return len(socket.getaddrinfo(host, 80))
-
-
+ROUND_TRIP = """
 def loopback_round_trip():
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -55,6 +41,27 @@ def loopback_round_trip():
     server.close()
     listener.close()
     return received
+"""
+
+CHILD = (
+    """
+import json
+import socket
+
+from memory_of_you.guard import GuardError, install_loopback_guard
+from memory_of_you.settings import AppSettings
+
+results = {
+    "installed": install_loopback_guard(AppSettings()),
+    "installed_again": install_loopback_guard(AppSettings()),
+}
+"""
+    + ATTEMPT
+    + ROUND_TRIP
+    + """
+
+def lookup_count(host):
+    return len(socket.getaddrinfo(host, 80))
 
 
 def unix_connect():
@@ -74,6 +81,67 @@ attempt("sendto_non_loopback", lambda: socket.socket(socket.AF_INET, socket.SOCK
 attempt("unix_connect", unix_connect)
 print(json.dumps(results))
 """
+)
+
+# prepare_process installs the guard too. Graphiti switches its telemetry off
+# under pytest, so the child hides pytest to run the branch the shell variable
+# controls; nothing here builds a Graphiti, so nothing is ever sent.
+PREPARE_CHILD = (
+    """
+import json
+import logging
+import os
+import socket
+import sys
+
+sys.modules.pop("pytest", None)
+
+from graphiti_core.telemetry.telemetry import is_telemetry_enabled
+
+from memory_of_you.guard import GuardError, prepare_process
+from memory_of_you.logging_setup import HANDLER_NAME
+from memory_of_you.settings import AppSettings
+
+results = {
+    "pytest_imported": "pytest" in sys.modules,
+    "telemetry_before": is_telemetry_enabled(),
+}
+added_hooks = []
+add_audit_hook = sys.addaudithook
+
+
+def counting_audit_hook(hook):
+    added_hooks.append(hook)
+    add_audit_hook(hook)
+
+
+def state():
+    root = logging.getLogger()
+    return {
+        "handlers": [handler.name for handler in root.handlers].count(HANDLER_NAME),
+        "level": root.level,
+        "hooks": len(added_hooks),
+        "telemetry": is_telemetry_enabled(),
+        "variable": os.environ["GRAPHITI_TELEMETRY_ENABLED"],
+    }
+
+
+sys.addaudithook = counting_audit_hook
+settings = AppSettings()
+prepare_process(settings)
+results["first"] = state()
+prepare_process(settings)
+results["second"] = state()
+"""
+    + ATTEMPT
+    + ROUND_TRIP
+    + """
+socket.setdefaulttimeout(5)
+attempt("connect_non_loopback", lambda: socket.socket().connect(("192.0.2.1", 9)))
+results["loopback_round_trip"] = loopback_round_trip()
+print(json.dumps(results))
+"""
+)
 
 
 @pytest.fixture(scope="module")
@@ -91,6 +159,20 @@ def guarded(tmp_path_factory):
         text=True,
         check=False,
         env={**os.environ, "MOY_OLLAMA_URL": "http://192.0.2.9:11434"},
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
+
+
+@pytest.fixture(scope="module")
+def prepared():
+    """The results of one child process that readied itself with telemetry on in its shell."""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", PREPARE_CHILD],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "GRAPHITI_TELEMETRY_ENABLED": "true"},
     )
     assert completed.returncode == 0, completed.stderr
     return json.loads(completed.stdout)
@@ -179,3 +261,27 @@ def test_the_message_names_the_operation_and_the_host_class_only(guarded):
 def test_a_second_install_adds_no_guard(guarded):
     assert guarded["installed"] is True
     assert guarded["installed_again"] is False
+
+
+def test_graphiti_telemetry_stays_off_even_when_the_shell_says_true(prepared):
+    # Read on the live branch: pytest is out of sys.modules and the variable said true.
+    assert prepared["pytest_imported"] is False
+    assert prepared["telemetry_before"] is True
+
+    assert prepared["first"]["variable"] == "false"
+    assert prepared["first"]["telemetry"] is False
+    assert prepared["second"]["telemetry"] is False
+
+
+def test_prepare_process_sets_up_logging_and_installs_the_guard(prepared):
+    assert prepared["first"]["handlers"] == 1
+    assert prepared["first"]["level"] == logging.INFO
+    assert prepared["first"]["hooks"] == 1
+
+    assert prepared["connect_non_loopback"]["refused"]["code"] == "NON_LOOPBACK_REFUSED"
+    assert prepared["loopback_round_trip"] == "pong"
+
+
+def test_a_second_prepare_process_adds_no_handler_and_no_guard(prepared):
+    assert prepared["second"]["handlers"] == 1
+    assert prepared["second"]["hooks"] == 1
