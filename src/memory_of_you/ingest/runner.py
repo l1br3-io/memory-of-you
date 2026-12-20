@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from memory_of_you.graph import EpisodeInput, Graph, GraphHealth
+from memory_of_you.graph import EpisodeInput, Graph, GraphError, GraphHealth
 from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
 from memory_of_you.ingest.journal import (
     IngestError,
@@ -49,8 +49,9 @@ async def run_ingest(
     *,
     graph: Graph | None = None,
     dry_run: bool = False,
+    retry_failed: bool = False,
 ) -> IngestReport:
-    """One run over an export: every chat parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph."""
+    """One run over an export: every chat parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph and picks up where the last run stopped."""
     if not dry_run and graph is None:
         raise ValueError("A real run needs an open graph, given to it by its caller")
     export = load_export(export_dir)
@@ -60,7 +61,9 @@ async def run_ingest(
     _check_plan(export, planned)
     with open_journal(settings, export_fingerprint(export_dir, export)) as journal:
         _record(journal, export, planned)
-        await _write(planned, journal, graph)
+        if retry_failed:
+            journal.reset_failed()
+        await _write(planned, journal, graph, settings.max_attempts)
         return _real_report(export, planned, journal, await graph.health())
 
 
@@ -104,12 +107,21 @@ async def _write(
     planned: Sequence[tuple[Chat, list[EpisodePlan]]],
     journal: Journal,
     graph: Graph,
+    max_attempts: int,
 ) -> None:
-    """Every planned episode sent one at a time, in chat order, and each marked done once the graph has taken it."""
+    """Every planned episode that is neither done nor out of attempts, sent one at a time in chat order: each marked done once the graph has taken it, and marked failed when the graph refuses it, which does not stop the run."""
+    states = journal.states()
     for _, plans in planned:
         for plan in plans:
-            await graph.add_episode(_episode(plan))
-            journal.mark_done(plan.uuid)
+            status, attempts = states[plan.uuid]
+            if status == "done" or (status == "failed" and attempts >= max_attempts):
+                continue
+            try:
+                await graph.add_episode(_episode(plan))
+            except GraphError as error:
+                journal.mark_failed(plan.uuid, error.code)
+            else:
+                journal.mark_done(plan.uuid)
 
 
 def _episode(plan: EpisodePlan) -> EpisodeInput:

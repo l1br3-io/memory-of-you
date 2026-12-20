@@ -100,11 +100,30 @@ class Journal:
             )
 
     def mark_done(self, uuid: str) -> None:
-        """One episode marked done: every message of it is in the graph."""
+        """One episode marked done, whatever went wrong with it before: every message of it is in the graph."""
         with self._writing():
             self._connection.execute(
-                "UPDATE episodes SET status = 'done', updated_at = ? WHERE uuid = ?",
+                "UPDATE episodes SET status = 'done', last_error = NULL, updated_at = ?"
+                " WHERE uuid = ?",
                 (_now(), uuid),
+            )
+
+    def mark_failed(self, uuid: str, error_code: str) -> None:
+        """One episode marked failed: one attempt more, the error's code kept and nothing of its text."""
+        with self._writing():
+            self._connection.execute(
+                "UPDATE episodes SET status = 'failed', attempts = attempts + 1,"
+                " last_error = ?, updated_at = ? WHERE uuid = ?",
+                (error_code, _now(), uuid),
+            )
+
+    def reset_failed(self) -> None:
+        """Every failed episode pending again, its attempt count back to zero and its error forgotten."""
+        with self._writing():
+            self._connection.execute(
+                "UPDATE episodes SET status = 'pending', attempts = 0, last_error = NULL,"
+                " updated_at = ? WHERE status = 'failed'",
+                (_now(),),
             )
 
     def done_messages(self) -> dict[int, int]:
@@ -117,6 +136,18 @@ class Journal:
         except sqlite3.Error as error:
             raise _unavailable(self._path) from error
         return dict(found)
+
+    def states(self) -> dict[str, tuple[str, int]]:
+        """The status and the attempt count of every episode, by uuid, read from `episodes` each time."""
+        try:
+            return {
+                uuid: (status, attempts)
+                for uuid, status, attempts in self._connection.execute(
+                    "SELECT uuid, status, attempts FROM episodes"
+                ).fetchall()
+            }
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
 
     def counts(self, chat_id: int) -> tuple[int, int]:
         """How many of a chat's episodes are done, and how many failed, counted from `episodes` each time."""

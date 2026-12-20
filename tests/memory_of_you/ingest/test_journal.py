@@ -341,6 +341,46 @@ def test_an_episode_marked_done_is_done_and_its_messages_count_under_its_chat(tm
     ]
 
 
+# ---- Failing and trying again ----
+
+
+def test_a_marked_failure_counts_one_attempt_more_and_keeps_only_the_error_code(
+    tmp_path,
+):
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_episodes([plan(1), plan(2)])
+        assert journal.states() == {"uuid-1": ("pending", 0), "uuid-2": ("pending", 0)}
+
+        journal.mark_failed("uuid-1", "GRAPH_WRITE_FAILED")
+        journal.mark_failed("uuid-1", "GRAPH_WRITE_FAILED")
+
+        assert journal.states() == {"uuid-1": ("failed", 2), "uuid-2": ("pending", 0)}
+        assert journal.counts(123) == (0, 1)
+    assert rows(
+        tmp_path / "ingest.db",
+        "SELECT status, attempts, last_error FROM episodes WHERE uuid = 'uuid-1'",
+    ) == [("failed", 2, "GRAPH_WRITE_FAILED")]
+
+
+def test_reset_failed_returns_every_failed_episode_to_pending_with_no_count_and_no_error(
+    tmp_path,
+):
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_episodes([plan(1), plan(2), plan(3)])
+        journal.mark_done("uuid-3")
+        journal.mark_failed("uuid-1", "E1")
+        journal.mark_failed("uuid-2", "E2")
+        journal.mark_failed("uuid-2", "E2")
+
+        journal.reset_failed()
+
+        assert journal.states() == {
+            "uuid-1": ("pending", 0),
+            "uuid-2": ("pending", 0),
+            "uuid-3": ("done", 0),
+        }
+
+
 # ---- A journal that cannot be used ----
 
 

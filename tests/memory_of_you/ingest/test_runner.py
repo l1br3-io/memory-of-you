@@ -75,6 +75,25 @@ def planted(count: int) -> list:
     ]
 
 
+def spaced_out(count: int) -> list:
+    """`count` planted messages 25 hours apart, so each one is an episode of its own."""
+    return [
+        fixtures.message(
+            number,
+            str(FIRST + number * 90_000),
+            fixtures.SENDER_MARKER,
+            "user7",
+            text=fixtures.TEXT_MARKER,
+        )
+        for number in range(1, count + 1)
+    ]
+
+
+def one_chat(messages: list) -> list:
+    """One private supergroup chat, its name the chat marker."""
+    return [fixtures.chat(123, fixtures.CHAT_MARKER, "private_supergroup", messages)]
+
+
 def two_chats() -> list:
     """Two chats: 45 planted messages in the first, so three episodes, and 7 in the second, so one."""
     return [
@@ -99,9 +118,11 @@ def dry_run(export_dir: Path, settings: IngestSettings, graph=None) -> IngestRep
     return asyncio.run(run_ingest(export_dir, settings, graph=graph, dry_run=True))
 
 
-def real_run(export_dir: Path, settings: IngestSettings, graph) -> IngestReport:
-    """A real run over an export into `graph`, awaited to its end."""
-    return asyncio.run(run_ingest(export_dir, settings, graph=graph))
+def real_run(
+    export_dir: Path, settings: IngestSettings, graph, **options
+) -> IngestReport:
+    """A real run over an export into `graph`, with `options` for `run_ingest`, awaited to its end."""
+    return asyncio.run(run_ingest(export_dir, settings, graph=graph, **options))
 
 
 def planned_episodes(export_dir: Path, settings: IngestSettings) -> list[EpisodePlan]:
@@ -114,13 +135,27 @@ def planned_episodes(export_dir: Path, settings: IngestSettings) -> list[Episode
     ]
 
 
-def read(journal_file: Path, sql: str) -> list[tuple]:
+def read(journal_file: Path, sql: str, *parameters: object) -> list[tuple]:
     """What a second connection reads from a journal file."""
     reader = sqlite3.connect(journal_file)
     try:
-        return reader.execute(sql).fetchall()
+        return reader.execute(sql, parameters).fetchall()
     finally:
         reader.close()
+
+
+def state_of(journal_file: Path, uuid: str) -> list[tuple]:
+    """The status, attempts and last error of one episode, as a second connection reads it."""
+    return read(
+        journal_file,
+        "SELECT status, attempts, last_error FROM episodes WHERE uuid = ?",
+        uuid,
+    )
+
+
+def uuids(calls: list) -> list[str]:
+    """The uuids of the episodes a run sent, in order."""
+    return [call.uuid for call in calls]
 
 
 def first_message_only(chat, messages, settings) -> list[EpisodePlan]:
@@ -398,6 +433,148 @@ def test_a_real_run_reports_the_storage_form_the_graph_reports(tmp_path):
     report = real_run(export_dir, settings_in(tmp_path / "data"), graph)
 
     assert report.storage_form == "directory"
+
+
+# ---- Resuming, failing and trying again ----
+
+FAILED = "GRAPH_WRITE_FAILED"
+
+
+def test_an_interrupted_run_resumes_with_exactly_the_remaining_calls(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(data)
+    graph = FakeGraph()
+    graph.raise_at = 5
+
+    with pytest.raises(KeyboardInterrupt):
+        real_run(export_dir, settings, graph)
+
+    # The interrupt loses the episode in flight alone: it stays pending, as do the five after it.
+    assert len(graph.calls) == 5
+    assert (
+        read(
+            data / "ingest.db",
+            "SELECT status, attempts, last_error FROM episodes ORDER BY start_ordinal",
+        )
+        == [("done", 0, None)] * 4 + [("pending", 0, None)] * 6
+    )
+    fifth = graph.calls[4].uuid
+    graph.calls.clear()
+
+    report = real_run(export_dir, settings, graph)
+
+    assert uuids(graph.calls) == [
+        plan.uuid for plan in planned_episodes(export_dir, settings)[4:]
+    ]
+    assert graph.calls[0].uuid == fifth
+    assert report.is_reconciled is True
+    assert report.ingested_messages() == 10
+
+
+def test_a_failing_episode_is_marked_failed_with_its_attempt_and_code_and_the_run_goes_on(
+    tmp_path,
+):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(data)
+    planned = planned_episodes(export_dir, settings)
+    failing = planned[6]
+    graph = FakeGraph()
+    graph.failing.add(failing.uuid)
+
+    report = real_run(export_dir, settings, graph)
+
+    assert uuids(graph.calls) == [plan.uuid for plan in planned]
+    assert state_of(data / "ingest.db", failing.uuid) == [("failed", 1, FAILED)]
+    assert report.chats == (ChatProgress(123, "private_supergroup", 10, 10, 9, 1),)
+    assert (report.episodes_done, report.episodes_failed) == (9, 1)
+    assert report.ingested_messages() == 9
+    assert report.is_reconciled is False
+
+
+def test_the_next_run_retries_only_the_failed_episode(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(data)
+    failing = planned_episodes(export_dir, settings)[6]
+    graph = FakeGraph()
+    graph.failing.add(failing.uuid)
+    real_run(export_dir, settings, graph)
+    graph.failing.clear()
+    graph.calls.clear()
+
+    report = real_run(export_dir, settings, graph)
+
+    assert uuids(graph.calls) == [failing.uuid]
+    assert state_of(data / "ingest.db", failing.uuid) == [("done", 1, None)]
+    assert report.is_reconciled is True
+
+
+def test_a_failed_episode_is_left_alone_once_it_is_out_of_attempts(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(data)  # three attempts at most, the default
+    planned = planned_episodes(export_dir, settings)
+    failing = planned[6]
+    graph = FakeGraph()
+    graph.failing.add(failing.uuid)
+    # Every run is one attempt more, and from the second on only the failed episode is sent.
+    for attempt, sent in enumerate((planned, [failing], [failing]), start=1):
+        graph.calls.clear()
+
+        real_run(export_dir, settings, graph)
+
+        assert uuids(graph.calls) == [plan.uuid for plan in sent]
+        assert state_of(data / "ingest.db", failing.uuid) == [
+            ("failed", attempt, FAILED)
+        ]
+    graph.calls.clear()
+
+    report = real_run(export_dir, settings, graph)
+
+    assert graph.calls == []
+    assert state_of(data / "ingest.db", failing.uuid) == [("failed", 3, FAILED)]
+    assert (report.episodes_done, report.episodes_failed, report.is_reconciled) == (
+        9,
+        1,
+        False,
+    )
+
+
+def test_retry_failed_resets_the_count_and_sends_the_episode_again(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(spaced_out(10)))
+    settings = settings_in(data)
+    failing = planned_episodes(export_dir, settings)[6]
+    graph = FakeGraph()
+    graph.failing.add(failing.uuid)
+    for _ in range(3):
+        real_run(export_dir, settings, graph)
+    graph.failing.clear()
+    graph.calls.clear()
+
+    report = real_run(export_dir, settings, graph, retry_failed=True)
+
+    assert uuids(graph.calls) == [failing.uuid]
+    assert state_of(data / "ingest.db", failing.uuid) == [("done", 0, None)]
+    assert report.is_reconciled is True
+
+
+def test_a_second_run_over_the_same_export_makes_no_graph_call_and_stays_reconciled(
+    tmp_path,
+):
+    export_dir = write_export(tmp_path, two_chats())
+    settings = settings_in(tmp_path / "data")
+    graph = FakeGraph()
+    first = real_run(export_dir, settings, graph)
+    graph.calls.clear()
+
+    second = real_run(export_dir, settings, graph)
+
+    assert graph.calls == []
+    assert second == first
+    assert second.is_reconciled is True
 
 
 # ---- The fake graph ----
