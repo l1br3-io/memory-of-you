@@ -10,6 +10,8 @@ from typing import Protocol
 from graphiti_core import Graphiti
 from graphiti_core.driver.relate_driver import RelateDriver
 from graphiti_core.nodes import EpisodeType, EpisodicNode
+from graphiti_core.prompts.models import Message
+from pydantic import BaseModel, ValidationError
 
 from memory_of_you.errors import MoyError
 from memory_of_you.graph.client import build_graph
@@ -75,6 +77,15 @@ class Graph(Protocol):
     async def search_facts(self, query: str) -> tuple[Fact, ...]: ...
 
     async def search(self, query: str) -> Retrieved: ...
+
+    async def complete_json(
+        self,
+        messages: Sequence[tuple[str, str]],
+        response_model: type[BaseModel],
+        *,
+        model: str | None = None,
+        max_tokens: int = 1024,
+    ) -> BaseModel: ...
 
     async def health(self) -> GraphHealth: ...
 
@@ -147,6 +158,40 @@ class EmbeddedGraph:
             for uuid in fact.episode_ids:
                 ranked.setdefault(uuid, None)
         return Retrieved(tuple(ranked)[: self._episode_limit], tuple(facts))
+
+    async def complete_json(
+        self,
+        messages: Sequence[tuple[str, str]],
+        response_model: type[BaseModel],
+        *,
+        model: str | None = None,
+        max_tokens: int = 1024,
+    ) -> BaseModel:
+        """Ask the model for one JSON object and return it checked against the model.
+
+        The reply is model output, so only the fields of the model come out. A reply
+        that is empty, is not JSON or does not fit the model raises
+        `GRAPH_LLM_FAILED`.
+        """
+        # Graphiti rewrites the messages it is given, so each call gets fresh ones.
+        sent = [Message(role=role, content=content) for role, content in messages]
+        reply = await _attempt(
+            self._graphiti.llm_client.generate_response(
+                sent,
+                response_model=response_model,
+                max_tokens=max_tokens,
+                model=model,
+            ),
+            "GRAPH_LLM_FAILED",
+            "The JSON completion",
+        )
+        try:
+            return response_model.model_validate(reply)
+        except ValidationError as error:
+            failure = _failure("GRAPH_LLM_FAILED", "The JSON completion", error)
+        # Raised outside the except block, so the library's exception is not chained
+        # to ours and its text travels nowhere.
+        raise failure
 
     async def _search(self, query: str, scope: str, limit: int):
         """Run one scope of Graphiti's search with its default methods."""
