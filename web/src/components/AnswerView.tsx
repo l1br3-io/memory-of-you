@@ -1,0 +1,63 @@
+import { useId } from 'react'
+import type { AnswerBody, Citation } from '../types'
+
+// The server already cuts an excerpt here, and counts code points as Python
+// does. The page cuts the same way, so an excerpt rich in emoji is not cut
+// twice as short, and no pair of surrogates is split.
+const EXCERPT_LIMIT = 200
+const DATE_FORMAT: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'long', year: 'numeric' }
+
+interface AnswerViewProps {
+  // The answer of an answered reply: its text and the messages it rests on.
+  answer: AnswerBody
+}
+
+function cut(excerpt: string): string {
+  const points = Array.from(excerpt)
+  return points.length > EXCERPT_LIMIT ? points.slice(0, EXCERPT_LIMIT).join('') : excerpt
+}
+
+// The server sends a time in UTC. The owner reads the day a message was sent
+// where they were, so the date is the viewer's own.
+function date(sentAt: string | null): string | undefined {
+  if (sentAt === null) return undefined
+  const parsed = new Date(sentAt)
+  return Number.isNaN(parsed.getTime()) ? sentAt : parsed.toLocaleDateString('en-GB', DATE_FORMAT)
+}
+
+function isText(part: string | undefined): part is string {
+  return part !== undefined
+}
+
+function Source({ citation }: { citation: Citation }) {
+  const chat = citation.chatName || `chat ${citation.chatId}`
+  const sender = citation.sender === 'me' ? 'you' : citation.sender
+  const meta = [chat, sender, date(citation.sentAt)].filter(isText).join(' · ')
+
+  return (
+    <li className="source">
+      <p className="source-meta">{meta}</p>
+      <p className="source-excerpt">{cut(citation.excerpt)}</p>
+    </li>
+  )
+}
+
+export function AnswerView({ answer }: AnswerViewProps) {
+  const headingId = useId()
+
+  return (
+    <div className="answer">
+      <p className="answer-text">{answer.text}</p>
+      {answer.citations.length > 0 && (
+        <section className="sources">
+          <h2 id={headingId}>Sources</h2>
+          <ol className="source-list" aria-labelledby={headingId}>
+            {answer.citations.map((citation, index) => (
+              <Source key={`${citation.chatId}:${citation.messageId}:${index}`} citation={citation} />
+            ))}
+          </ol>
+        </section>
+      )}
+    </div>
+  )
+}
