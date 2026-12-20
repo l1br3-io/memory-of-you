@@ -1,5 +1,8 @@
 """The answer engine: retrieve, ask, check the reply in code, retry once, or refuse."""
 
+import asyncio
+import logging
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,9 +19,13 @@ from memory_of_you.ask.prompt import (
     user_message,
 )
 from memory_of_you.ask.settings import AskSettings
-from memory_of_you.graph import Graph
+from memory_of_you.errors import MoyError
+from memory_of_you.graph import Graph, GraphError
 from memory_of_you.ingest import ParsedEpisode, parse_body
 
+LOGGER = logging.getLogger(__name__)
+ANSWER_FAILED = "ANSWER_FAILED"
+TIMEOUT_MESSAGE = "The question was not answered in time."
 EXCERPT_MAX_CHARS = 200
 MAX_ASKS = 2  # the first ask and one corrective retry
 SYSTEM = "system"
@@ -42,6 +49,14 @@ REFUSAL_TEXT = {
         "so no answer is shown."
     ),
 }
+
+
+class AskTimeout(Exception):
+    """The call ran out of its `answer_timeout_seconds`; nothing partial is returned."""
+
+
+class AskError(MoyError):
+    """Answering failed for a reason that is neither the graph's nor a refusal."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,19 +97,69 @@ class Evidence:
         """The bodies, in the order they are shown."""
         return tuple(shown.body for shown in self.episodes)
 
+    @property
+    def line_count(self) -> int:
+        """How many message lines the bodies hold."""
+        return sum(len(shown.parsed.lines) for shown in self.episodes)
+
+
+@dataclass(slots=True)
+class _Counts:
+    """What one call did so far, in numbers: the only thing about it that is logged."""
+
+    episodes: int = 0  # shown to the model
+    lines: int = 0  # shown to the model
+    skipped: int = 0  # bodies that did not parse
+    asks: int = 0  # calls made to the model
+
 
 async def answer(question: str, graph: Graph, settings: AskSettings) -> Answer:
-    """Answer `question` from the messages found for it, or refuse: a citation only ever names a message the model was shown."""
+    """Answer `question` from the messages found for it, or refuse, within `answer_timeout_seconds`: a citation only ever names a message the model was shown."""
     asked = _checked_question(question, settings.question_max_chars)
+    started = time.perf_counter()
+    counts = _Counts()
+    event = "unfinished"
+    result: Answer | None = None
+    code: str | None = None
+    try:
+        async with asyncio.timeout(settings.answer_timeout_seconds):
+            result = await _answer(asked, graph, settings, counts)
+    except TimeoutError:
+        event, failure = "timed_out", AskTimeout(TIMEOUT_MESSAGE)
+    except GraphError as error:
+        # The graph's own error, code and all: the API tells an unreachable Ollama by it.
+        event, code = "graph_error", error.code
+        raise
+    except Exception as error:  # noqa: BLE001
+        # Whatever it is, it is neither the graph's own error nor the time running out:
+        # it becomes AskError, built here and raised after the except block so that
+        # nothing of the original is chained to it.
+        event, failure, code = "failed", _ask_error(error), ANSWER_FAILED
+    else:
+        event = "refused" if result.is_refused else "answered"
+        return result
+    finally:
+        _log(event, asked, counts, result, code, time.perf_counter() - started)
+    raise failure
+
+
+async def _answer(
+    asked: str, graph: Graph, settings: AskSettings, counts: _Counts
+) -> Answer:
+    """Retrieve, read the evidence and ask until a reply holds up or the one retry is spent; what was done goes into `counts`."""
     found = await graph.search(asked)
     if not found.episode_ids:
         return _refusal(RefusalReason.NOTHING_RETRIEVED)
     evidence = await read_evidence(
         graph, found.episode_ids, settings.evidence_max_chars
     )
+    counts.episodes = len(evidence.episodes)
+    counts.lines = evidence.line_count
+    counts.skipped = evidence.skipped
     citable = _citable(evidence)
     added: str | None = None
     for _ in range(MAX_ASKS):
+        counts.asks += 1
         draft = await _ask(graph, evidence.bodies, asked, settings, added)
         if not draft.supported:
             return _refusal(RefusalReason.NOT_IN_HISTORY)
@@ -210,3 +275,39 @@ def _checked_question(question: str, max_chars: int) -> str:
 def _refusal(reason: RefusalReason) -> Answer:
     """The refused answer for `reason`: its fixed text, and no citation."""
     return Answer(True, REFUSAL_TEXT[reason], (), reason)
+
+
+def _ask_error(error: Exception) -> AskError:
+    """The error for an exception that is neither the graph's nor a timeout, named by the exception's class and nothing else."""
+    return AskError(
+        ANSWER_FAILED,
+        f"Answering the question failed ({type(error).__name__}).",
+        type(error).__name__,
+    )
+
+
+def _log(
+    event: str,
+    asked: str,
+    counts: _Counts,
+    result: Answer | None,
+    code: str | None,
+    seconds: float,
+) -> None:
+    """One record for an ended call: counts, the refusal reason or the error code, and the duration; never a text that went through the call."""
+    named: list[tuple[str, object]] = [
+        ("question_chars", len(asked)),
+        ("episodes", counts.episodes),
+        ("lines", counts.lines),
+        ("skipped", counts.skipped),
+        ("asks", counts.asks),
+        ("citations", len(result.citations) if result is not None else 0),
+    ]
+    if result is not None and result.reason is not None:
+        named.append(("reason", result.reason))
+    if code is not None:
+        named.append(("code", code))
+    named.append(("seconds", f"{seconds:.3f}"))
+    line = " ".join(f"{name}={value}" for name, value in named)
+    # A call that failed is a warning; an answer or a refusal is news.
+    LOGGER.log(logging.WARNING if code else logging.INFO, "ask.%s %s", event, line)

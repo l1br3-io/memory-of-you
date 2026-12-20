@@ -1,5 +1,6 @@
 """A fake graph for the tests of the modules that use one: `ingest` and `ask`."""
 
+import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -45,6 +46,17 @@ class FakeGraph:
         self.searches: list[str] = []
         self.reads: list[tuple[str, ...]] = []
         self.completions: list[Completion] = []
+        # The methods, by name, that never return once called: a call that hangs.
+        self.hangs: set[str] = set()
+        # What a method raises instead of answering, by name.
+        self.raises: dict[str, BaseException] = {}
+
+    async def _held_up(self, name: str) -> None:
+        """Wait forever when `name` hangs; raise what `name` was told to raise."""
+        if name in self.hangs:
+            await asyncio.Event().wait()
+        if name in self.raises:
+            raise self.raises[name]
 
     async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord:
         self.calls.append(episode)
@@ -63,10 +75,12 @@ class FakeGraph:
 
     async def search(self, query: str) -> Retrieved:
         self.searches.append(query)
+        await self._held_up("search")
         return Retrieved(self.found, ())
 
     async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]:
         self.reads.append(tuple(uuids))
+        await self._held_up("get_episodes")
         return [self.episodes[uuid] for uuid in uuids if uuid in self.episodes]
 
     async def complete_json(
@@ -80,6 +94,7 @@ class FakeGraph:
         self.completions.append(
             Completion(tuple(messages), response_model, model, max_tokens)
         )
+        await self._held_up("complete_json")
         if not self.replies:
             raise RuntimeError("the fake graph has no reply left to give")
         reply = self.replies.pop(0)
