@@ -22,10 +22,10 @@ from memory_of_you.telegram_export import (
 from tests.memory_of_you.telegram_export import fixtures
 
 # Planted as a chat name, a sender name and a message text: no error may carry one out.
-CHAT_MARKER = "MARKER-the-chat"
-SENDER_MARKER = "MARKER-the-sender"
-TEXT_MARKER = "MARKER-the-text"
-MARKERS = (CHAT_MARKER, SENDER_MARKER, TEXT_MARKER)
+CHAT_MARKER = fixtures.CHAT_MARKER
+SENDER_MARKER = fixtures.SENDER_MARKER
+TEXT_MARKER = fixtures.TEXT_MARKER
+MARKERS = fixtures.MARKERS
 
 # Far past the recursion limit, which is 1000 in this interpreter.
 NESTING = 100_000

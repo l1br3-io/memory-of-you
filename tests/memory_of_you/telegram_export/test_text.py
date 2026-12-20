@@ -8,39 +8,6 @@ import pytest
 from memory_of_you.telegram_export import load_export
 from tests.memory_of_you.telegram_export import fixtures
 
-# Every entity type the exporter writes, in its order, each with the extra key
-# it may carry, the text it stands on and what it contributes. A text link is
-# the only one that brings more than its own text.
-DOCUMENTED_ENTITIES = [
-    ("unknown", {}, "a part of no known type", "a part of no known type"),
-    ("mention", {}, "@someone", "@someone"),
-    ("hashtag", {}, "#topic", "#topic"),
-    ("bot_command", {}, "/start", "/start"),
-    ("link", {}, "https://example.org", "https://example.org"),
-    ("email", {}, "someone@example.org", "someone@example.org"),
-    ("bold", {}, "a bold part", "a bold part"),
-    ("italic", {}, "an italic part", "an italic part"),
-    ("code", {}, "a code part", "a code part"),
-    ("pre", {"language": "python"}, "a pre part", "a pre part"),
-    ("plain", {}, "a plain part", "a plain part"),
-    (
-        "text_link",
-        {"href": "https://example.org"},
-        "the docs",
-        "the docs (https://example.org)",
-    ),
-    ("mention_name", {"user_id": "6013"}, "a display name", "a display name"),
-    ("phone", {}, "+1 555 0100", "+1 555 0100"),
-    ("cashtag", {}, "$TG", "$TG"),
-    ("underline", {}, "an underlined part", "an underlined part"),
-    ("strikethrough", {}, "a struck part", "a struck part"),
-    ("blockquote", {"collapsed": "false"}, "a quoted part", "a quoted part"),
-    ("bank_card", {}, "0000 0000 0000 0000", "0000 0000 0000 0000"),
-    ("ton_address", {}, "EQ" + "x" * 46, "EQ" + "x" * 46),
-    ("spoiler", {}, "a hidden part", "a hidden part"),
-    ("custom_emoji", {"document_id": "6013"}, "a custom emoji", "a custom emoji"),
-]
-
 
 def message_entry(**fields: Any) -> dict[str, Any]:
     """One message entry carrying `fields`."""
@@ -113,8 +80,8 @@ def test_a_text_link_whose_text_is_its_target_is_written_once(tmp_path):
 
 @pytest.mark.parametrize(
     "type_value, extra, piece, expected",
-    DOCUMENTED_ENTITIES,
-    ids=[type_value for type_value, _, _, _ in DOCUMENTED_ENTITIES],
+    fixtures.DOCUMENTED_ENTITIES,
+    ids=[type_value for type_value, _, _, _ in fixtures.DOCUMENTED_ENTITIES],
 )
 def test_each_documented_entity_type_contributes_what_the_spec_says(
     tmp_path, type_value, extra, piece, expected

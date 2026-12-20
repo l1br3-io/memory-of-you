@@ -14,6 +14,46 @@ RESULT_FILE = "result.json"
 # The exporter writes a sentence of its own here. Nothing reads it, so it is not copied.
 ABOUT = "synthetic export"
 
+# Planted as a chat name, a sender name and a message text: no error and no log
+# record may carry one out.
+CHAT_MARKER = "MARKER-the-chat"
+SENDER_MARKER = "MARKER-the-sender"
+TEXT_MARKER = "MARKER-the-text"
+MARKERS = (CHAT_MARKER, SENDER_MARKER, TEXT_MARKER)
+
+# Every entity type the exporter writes, in its order, each with the extra key
+# it may carry, the text it stands on and what it contributes. A text link is
+# the only one that brings more than its own text.
+DOCUMENTED_ENTITIES = [
+    ("unknown", {}, "a part of no known type", "a part of no known type"),
+    ("mention", {}, "@someone", "@someone"),
+    ("hashtag", {}, "#topic", "#topic"),
+    ("bot_command", {}, "/start", "/start"),
+    ("link", {}, "https://example.org", "https://example.org"),
+    ("email", {}, "someone@example.org", "someone@example.org"),
+    ("bold", {}, "a bold part", "a bold part"),
+    ("italic", {}, "an italic part", "an italic part"),
+    ("code", {}, "a code part", "a code part"),
+    ("pre", {"language": "python"}, "a pre part", "a pre part"),
+    ("plain", {}, "a plain part", "a plain part"),
+    (
+        "text_link",
+        {"href": "https://example.org"},
+        "the docs",
+        "the docs (https://example.org)",
+    ),
+    ("mention_name", {"user_id": "6013"}, "a display name", "a display name"),
+    ("phone", {}, "+1 555 0100", "+1 555 0100"),
+    ("cashtag", {}, "$TG", "$TG"),
+    ("underline", {}, "an underlined part", "an underlined part"),
+    ("strikethrough", {}, "a struck part", "a struck part"),
+    ("blockquote", {"collapsed": "false"}, "a quoted part", "a quoted part"),
+    ("bank_card", {}, "0000 0000 0000 0000", "0000 0000 0000 0000"),
+    ("ton_address", {}, "EQ" + "x" * 46, "EQ" + "x" * 46),
+    ("spoiler", {}, "a hidden part", "a hidden part"),
+    ("custom_emoji", {"document_id": "6013"}, "a custom emoji", "a custom emoji"),
+]
+
 
 def chat(
     chat_id: int, name: str | None, kind: str | None, messages: list[Any] | None = None
