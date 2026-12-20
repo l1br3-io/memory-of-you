@@ -1,0 +1,82 @@
+"""The error envelope: one shape for every failure, a stable code, and a message that names nothing."""
+
+import logging
+
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from memory_of_you.api.schemas import ErrorBody, ErrorEnvelope
+
+LOGGER = logging.getLogger(__name__)
+
+NOT_FOUND_MESSAGE = "There is nothing at this address."
+METHOD_NOT_ALLOWED_MESSAGE = "This address does not answer that method."
+VALIDATION_ERROR_MESSAGE = "The request is not valid."
+INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
+
+
+def error_response(
+    status: int, code: str, message: str, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    """A failure as the envelope, the one error shape."""
+    envelope = ErrorEnvelope(error=ErrorBody(code=code, message=message))
+    return JSONResponse(envelope.model_dump(), status_code=status, headers=headers)
+
+
+async def not_found_or_wrong_method(
+    request: Request, error: HTTPException
+) -> JSONResponse:
+    """The router's own 404 and 405, in the envelope and with the framework's `Allow` header.
+
+    Any other `HTTPException` is a status the contract does not list, so it is
+    left to rise: the boundary reports it as the internal error it is.
+    """
+    if error.status_code == 404:
+        return error_response(404, "NOT_FOUND", NOT_FOUND_MESSAGE, error.headers)
+    if error.status_code == 405:
+        return error_response(
+            405, "METHOD_NOT_ALLOWED", METHOD_NOT_ALLOWED_MESSAGE, error.headers
+        )
+    raise error
+
+
+async def invalid_request(
+    request: Request, error: RequestValidationError
+) -> JSONResponse:
+    """A request FastAPI could not validate. What it found wrong holds the request's own content, so nothing of it is repeated."""
+    return error_response(422, "VALIDATION_ERROR", VALIDATION_ERROR_MESSAGE)
+
+
+class ErrorBoundary:
+    """The middleware that turns an exception nobody mapped into the 500 envelope.
+
+    It has to catch the exception itself: the framework's own error layer sends
+    a plain 500 and then raises the exception again for the server to print,
+    which would put its text and its traceback in the log.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def track(message: Message) -> None:
+            nonlocal started
+            started = started or message["type"] == "http.response.start"
+            await send(message)
+
+        try:
+            await self.app(scope, receive, track)
+        except Exception as error:
+            LOGGER.error("api.request_failed exception=%s", type(error).__name__)
+            if started:
+                raise  # the response is on its way and cannot be replaced
+            response = error_response(500, "INTERNAL_ERROR", INTERNAL_ERROR_MESSAGE)
+            await response(scope, receive, send)

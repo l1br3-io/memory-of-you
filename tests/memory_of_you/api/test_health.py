@@ -187,7 +187,7 @@ def test_allowed_hosts_come_from_the_environment(monkeypatch):
 def test_just_serve_imports_an_app_built_by_the_factory():
     assert isinstance(app, FastAPI)
     assert create_app() is not app
-    assert [route.path for route in app.routes] == ["/api/health"]
+    assert [route.path for route in app.routes] == ["/api/health", "/api/answers"]
 
 
 # ---- The assumption under the host check's tests ----

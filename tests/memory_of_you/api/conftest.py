@@ -1,6 +1,7 @@
 """Shared fixtures for the api tests: an app wired to the fake graph and a faked Ollama check, served through a TestClient."""
 
 import os
+import re
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
@@ -22,6 +23,20 @@ from tests.memory_of_you.fakes.graph import FakeGraph
 BASE_URL = "http://127.0.0.1"
 VERSION_PATH = "/api/version"
 TAGS_PATH = "/api/tags"
+QUESTION = {
+    "question": "When did Anna move to Lisbon?"
+}  # a request the endpoint accepts
+UPPER_SNAKE = re.compile(r"[A-Z]+(?:_[A-Z]+)*")
+
+
+def envelope(response) -> dict:
+    """The `error` object of a failure, after checking the body is the one error shape and nothing more."""
+    body = response.json()
+    assert set(body) == {"error"}
+    error = body["error"]
+    assert set(error) == {"code", "message"}
+    assert UPPER_SNAKE.fullmatch(error["code"])
+    return error
 
 
 @pytest.fixture(autouse=True)
@@ -121,6 +136,25 @@ async def no_engine(question: str, graph: Graph, settings: ApiSettings) -> Answe
     raise AssertionError("the engine was called")
 
 
+class ScriptedEngine:
+    """The engine as a test scripts it: records each question, then returns `outcome` or raises it.
+
+    `calls` holds the questions it was asked, so a test can see it was not.
+    """
+
+    def __init__(self, outcome: Answer | Exception) -> None:
+        self.outcome = outcome
+        self.calls: list[str] = []
+
+    async def __call__(
+        self, question: str, graph: Graph, settings: ApiSettings
+    ) -> Answer:
+        self.calls.append(question)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
 class Api:
     """One app under test: the doubles it is wired to, a builder, and a client served by it."""
 
@@ -130,6 +164,7 @@ class Api:
         self.prepared: list[ApiSettings] = []  # the settings prepare_process was given
         self.opener = GraphOpener(self.events)
         self.ollama = FakeOllama()
+        self.engine = no_engine  # a test sets its own before `serving`
 
     def prepare(self, settings: ApiSettings) -> None:
         """Stands in for `prepare_process`: records the call on the timeline."""
@@ -145,7 +180,7 @@ class Api:
         return create_app(
             settings if settings is not None else self.settings(),
             open_graph=self.opener,
-            engine=no_engine,
+            engine=self.engine,
             check_ollama=self.ollama.check,
         )
 

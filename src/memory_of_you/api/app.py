@@ -11,10 +11,22 @@ from contextlib import (
 from dataclasses import dataclass
 
 from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
 
 from memory_of_you import __version__
-from memory_of_you.api.schemas import HealthResponse, graph_state, ollama_health
+from memory_of_you.api.errors import (
+    ErrorBoundary,
+    invalid_request,
+    not_found_or_wrong_method,
+)
+from memory_of_you.api.schemas import (
+    AnswerRequest,
+    HealthResponse,
+    graph_state,
+    ollama_health,
+)
 from memory_of_you.api.settings import ApiSettings
 from memory_of_you.ask import Answer, AskSettings, answer
 from memory_of_you.graph import (
@@ -92,7 +104,17 @@ def create_app(
         finally:
             await stack.aclose()
 
-    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        exception_handlers={
+            HTTPException: not_found_or_wrong_method,
+            RequestValidationError: invalid_request,
+        },
+    )
+    app.add_middleware(ErrorBoundary)
 
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -107,6 +129,11 @@ def create_app(
             ollama=ollama,
             graph=graph,
         )
+
+    @app.post("/api/answers")
+    async def answers(request: AnswerRequest):
+        """Carry a validated question to the engine and return what it answers."""
+        return await engine(request.question, running.graph, settings)
 
     return app
 

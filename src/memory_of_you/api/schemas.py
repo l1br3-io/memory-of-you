@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
 from memory_of_you.graph import GraphHealth
@@ -15,6 +15,25 @@ class Wire(BaseModel):
     model_config = ConfigDict(
         alias_generator=to_camel, validate_by_name=True, serialize_by_alias=True
     )
+
+
+class AnswerRequest(BaseModel):
+    """A question as it arrives. It is checked here, before the engine is called."""
+
+    question: str = Field(min_length=1, max_length=500)
+
+
+class ErrorBody(Wire):
+    """The `error` object of the envelope: a stable code and a message that names nothing."""
+
+    code: str
+    message: str
+
+
+class ErrorEnvelope(Wire):
+    """The one shape of every failure."""
+
+    error: ErrorBody
 
 
 class OllamaHealth(Wire):
