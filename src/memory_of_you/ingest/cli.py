@@ -6,9 +6,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from pydantic import ValidationError
+
+from memory_of_you.errors import MoyError
 from memory_of_you.graph import open_graph
 from memory_of_you.ingest import IngestReport, IngestSettings, run_ingest
-from memory_of_you.ingest.journal import IngestError
 from memory_of_you.telegram_export import ExportError
 
 RECONCILED = 0
@@ -21,7 +23,12 @@ ROW = "{:>13}  {:<18}  {:>8}  {:>8}  {:>4}  {:>6}"
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one ingest from the command line and return its exit code: 0 when reconciled or a dry run, 1 when episodes failed, and 2 when it could not start."""
     arguments = _parse(argv)
-    settings = IngestSettings()
+    try:
+        settings = IngestSettings()
+    except ValidationError as error:
+        return _refuse(
+            "A setting has a value it cannot take", f"Check {_refused(error)}"
+        )
     try:
         if arguments.dry_run:
             report = asyncio.run(run_ingest(arguments.folder, settings, dry_run=True))
@@ -29,13 +36,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = asyncio.run(
                 _real_run(arguments.folder, settings, arguments.retry_failed)
             )
-    except (ExportError, IngestError) as error:
-        print(f"moy-ingest: {error.message}", file=sys.stderr)
-        if error.hint:
-            print(f"Hint: {error.hint}", file=sys.stderr)
-        return COULD_NOT_START
+    except (ExportError, MoyError) as error:
+        return _refuse(error.message, error.hint)
     print(_report(report))
     return RECONCILED if report.was_dry_run or report.is_reconciled else FAILED_EPISODES
+
+
+def _refuse(message: str, hint: str) -> int:
+    """Say on stderr why a run could not start, and return its exit code."""
+    print(f"moy-ingest: {message}", file=sys.stderr)
+    if hint:
+        print(f"Hint: {hint}", file=sys.stderr)
+    return COULD_NOT_START
+
+
+def _refused(error: ValidationError) -> str:
+    """The environment variables whose values the settings refused, by name: the values themselves are never printed."""
+    prefix = IngestSettings.model_config["env_prefix"]
+    return ", ".join(
+        f"{prefix}{'.'.join(str(part) for part in failed['loc']).upper()}"
+        for failed in error.errors()
+    )
 
 
 def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:

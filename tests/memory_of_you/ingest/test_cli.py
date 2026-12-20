@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 import pytest
 
+from memory_of_you.graph import GraphError
 from memory_of_you.ingest import IngestSettings, open_journal
 from memory_of_you.ingest.cli import main
 from tests.memory_of_you.fakes.graph import FakeGraph
@@ -33,6 +34,18 @@ def opened_with(graph: FakeGraph):
     @asynccontextmanager
     async def open(settings) -> AsyncIterator[FakeGraph]:
         yield graph
+
+    return open
+
+
+def refusing_with(error: BaseException):
+    """A stand-in for `open_graph` that fails on entry with `error`, as a graph that cannot be opened does."""
+
+    @asynccontextmanager
+    async def open(settings) -> AsyncIterator[FakeGraph]:
+        raise error
+        # Never reached: it makes this an async generator.
+        yield None
 
     return open
 
@@ -141,6 +154,47 @@ def test_a_journal_of_another_export_exits_2(tmp_path, capsys):
             f" {tmp_path / 'data' / 'graph.rl'} to start over"
         ),
     ]
+
+
+def test_a_graph_that_cannot_be_opened_exits_2(tmp_path, capsys, monkeypatch):
+    export_dir = write_export(tmp_path, two_chats())
+    monkeypatch.setattr(
+        "memory_of_you.ingest.cli.open_graph",
+        refusing_with(
+            GraphError(
+                "GRAPH_OPEN_FAILED",
+                "Opening the graph failed (OSError).",
+                "OSError",
+                "Check that this user can write where the graph lives, and that nothing else stands in its place.",
+            )
+        ),
+    )
+
+    code = main([str(export_dir)])
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "moy-ingest: Opening the graph failed (OSError).\n"
+        "Hint: Check that this user can write where the graph lives, and that nothing else stands in its place.\n"
+    )
+    assert not (tmp_path / "data" / "ingest.db").exists()
+
+
+def test_a_setting_with_a_value_it_cannot_take_exits_2(tmp_path, capsys, monkeypatch):
+    export_dir = write_export(tmp_path, two_chats())
+    monkeypatch.setenv("MOY_LOG_LEVEL", "verbose")
+
+    code = main([str(export_dir), "--dry-run"])
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == (
+        "moy-ingest: A setting has a value it cannot take\nHint: Check MOY_LOG_LEVEL\n"
+    )
+    assert not (tmp_path / "data").exists()
 
 
 def test_a_call_with_no_folder_cannot_start():
