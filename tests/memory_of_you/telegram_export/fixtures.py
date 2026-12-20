@@ -50,6 +50,21 @@ def message(
     }
 
 
+def service(
+    message_id: int,
+    date_unixtime: str,
+    actor: str | None = None,
+    actor_id: str | None = None,
+    **fields: Any,
+) -> dict[str, Any]:
+    """One service entry: the keys of a message entry, with `type: service` and `actor` in place of a sender."""
+    return message(
+        message_id,
+        date_unixtime,
+        **{"type": "service", "actor": actor, "actor_id": actor_id, **fields},
+    )
+
+
 def whole_account_export(
     chats: list[Any], left_chats: list[Any] | None = None, user_id: int | None = None
 ) -> dict[str, Any]:

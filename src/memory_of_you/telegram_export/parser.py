@@ -1,24 +1,60 @@
 """The one entry point of the module: an export folder in, an `Export` out."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
-from memory_of_you.telegram_export.model import Chat, ChatKind, Export, ExportError
+from memory_of_you.telegram_export.model import (
+    Chat,
+    ChatKind,
+    Export,
+    ExportError,
+    Message,
+    MessageKind,
+)
 
 RESULT_FILE = "result.json"
+UNSUPPORTED_TEXT = "[unsupported message type]"
+# What an entry without a time is sorted as, so it comes after every timed entry of its chat.
+NO_TIME = datetime.min.replace(tzinfo=UTC)
 
 
 def load_export(export_dir: Path) -> Export:
-    """Load a whole-account export; a file that is missing, unreadable, not valid JSON or of another layout raises `ExportError`."""
+    """Load a whole-account export; a file that is missing, unreadable, not valid JSON or shaped unlike the documented export raises `ExportError`."""
     document = _read_document(export_dir / RESULT_FILE)
     if not isinstance(document, dict):
         raise _unsupported_layout()
     entries = _chat_list(document, "chats")
     if "left_chats" in document:
         entries = entries + _chat_list(document, "left_chats")
-    return Export(
-        owner_id=_owner_id(document), chats=[_chat(entry) for entry in entries]
-    )
+    chats: list[Chat] = []
+    messages: dict[int, tuple[Message, ...]] = {}
+    for number, raw_chat in enumerate(entries, start=1):
+        where = f"chat {number}"
+        chat_entry = _object(raw_chat, where)
+        chat_id = _integer(chat_entry, "id", where)
+        if chat_id in messages:
+            first = list(messages).index(chat_id) + 1
+            raise _mismatch(f"chats {first} and {number} share an id")
+        messages[chat_id] = tuple(
+            sorted(
+                (
+                    _message(raw_message, chat_id, f"message {index} of {where}")
+                    for index, raw_message in enumerate(
+                        _list(chat_entry, "messages", where), start=1
+                    )
+                ),
+                key=_order,
+            )
+        )
+        chats.append(
+            Chat(
+                id=chat_id,
+                name=_string(chat_entry, "name"),
+                kind=_chat_kind(chat_entry.get("type")),
+            )
+        )
+    return Export(owner_id=_owner_id(document), chats=chats, _messages=messages)
 
 
 def _read_document(path: Path) -> object:
@@ -67,18 +103,121 @@ def _unsupported_layout() -> ExportError:
     )
 
 
+def _mismatch(what: str) -> ExportError:
+    """The error for a shape this version does not read; it says where by position and never what was there."""
+    return ExportError(
+        "EXPORT_SCHEMA_MISMATCH",
+        f"The export is shaped unlike the documented one: {what}",
+        "Report the counts; the export may come from an unsupported version",
+    )
+
+
+def _message(raw_message: object, chat_id: int, where: str) -> Message:
+    """One entry as a `Message`; only `id` and `type` have to be there, a message or a service entry needs a time too, and every other key is read by kind."""
+    raw = _object(raw_message, where)
+    message_id = _integer(raw, "id", where)
+    kind = _kind(raw, where)
+    at = _moment(raw.get("date_unixtime"))
+    # The exporter writes an unsupported entry as an id and a type alone, so it names no time.
+    if at is None and kind is not MessageKind.UNSUPPORTED:
+        raise _mismatch(f"{where} has no date_unixtime")
+    sender = sender_id = None
+    if kind is MessageKind.MESSAGE:
+        sender, sender_id = _string(raw, "from"), _string(raw, "from_id")
+    elif kind is MessageKind.SERVICE:
+        sender, sender_id = _string(raw, "actor"), _string(raw, "actor_id")
+    return Message(
+        chat_id=chat_id,
+        id=message_id,
+        at=at,
+        kind=kind,
+        sender_id=sender_id,
+        sender=sender,
+        # Whose message this is, and what it says, are not read yet.
+        is_mine=None,
+        text=UNSUPPORTED_TEXT if kind is MessageKind.UNSUPPORTED else "",
+        reply_to=_integer_or_none(raw, "reply_to_message_id"),
+        edited_at=_moment(raw.get("edited_unixtime")),
+        forwarded_from=_string(raw, "forwarded_from"),
+        media_type=_string(raw, "media_type"),
+    )
+
+
+def _order(message: Message) -> tuple[bool, datetime, int]:
+    """What a chat's messages are sorted by: time first, then id, and an entry without a time last."""
+    timed = message.at is not None
+    return (not timed, message.at if timed else NO_TIME, message.id)
+
+
+def _kind(raw: dict[str, object], where: str) -> MessageKind:
+    """The kind of one entry from its `type`; a type outside the three is `UNSUPPORTED`, and no type at all is no shape we read."""
+    type_value = raw.get("type")
+    if not isinstance(type_value, str):
+        raise _mismatch(f"{where} has no type")
+    try:
+        return MessageKind(type_value)
+    except ValueError:
+        return MessageKind.UNSUPPORTED
+
+
+def _object(value: object, where: str) -> dict[str, object]:
+    """`value` as a JSON object; anything else is no shape we read."""
+    if not isinstance(value, dict):
+        raise _mismatch(f"{where} is not an object")
+    return value
+
+
+def _list(holder: dict[str, object], key: str, where: str) -> list[object]:
+    """The list `holder[key]` has to hold; one that is absent or of another type is no shape we read."""
+    value = holder.get(key)
+    if isinstance(value, list):
+        return value
+    raise _mismatch(f"{where} has no {key} list")
+
+
+def _integer(holder: dict[str, object], key: str, where: str) -> int:
+    """The integer `holder[key]` has to hold; one that is absent or of another type is no shape we read."""
+    value = _integer_or_none(holder, key)
+    if value is None:
+        raise _mismatch(f"{where} has no integer {key}")
+    return value
+
+
+def _integer_or_none(holder: dict[str, object], key: str) -> int | None:
+    """An integer the holder may carry; absent or of another type reads as absent."""
+    value = holder.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _string(holder: dict[str, object], key: str) -> str | None:
+    """A string the holder may carry; absent or of another type reads as absent."""
+    value = holder.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _moment(value: object) -> datetime | None:
+    """The timezone-aware UTC time of a `*_unixtime` string; anything that names no time is `None`."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromtimestamp(int(value), UTC)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def _owner_id(document: dict[str, object]) -> int | None:
-    """The owner's user id; `None` when the export carries no personal information."""
+    """The owner's user id; `None` when the export carries none that is a number."""
     personal = document.get("personal_information")
     if not isinstance(personal, dict):
         return None
-    return personal.get("user_id")
+    return _integer_or_none(personal, "user_id")
 
 
-def _chat(entry: dict[str, object]) -> Chat:
-    """The chat of one entry; a type that is null or not one of the ten is `UNKNOWN`."""
+def _chat_kind(value: object) -> ChatKind:
+    """The kind of one chat; a type that is null or not one of the ten is `UNKNOWN`."""
     try:
-        kind = ChatKind(entry.get("type"))
+        return ChatKind(value)
     except ValueError:
-        kind = ChatKind.UNKNOWN
-    return Chat(id=entry["id"], name=entry.get("name"), kind=kind)
+        return ChatKind.UNKNOWN

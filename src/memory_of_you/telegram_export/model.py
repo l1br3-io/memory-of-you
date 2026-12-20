@@ -1,6 +1,8 @@
 """The data this module hands out: the only types that cross its boundary."""
 
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
@@ -40,7 +42,7 @@ class Chat:
 class Message:
     chat_id: int
     id: int  # Telegram message id; may be negative
-    at: datetime  # timezone-aware UTC, always from date_unixtime
+    at: datetime | None  # timezone-aware UTC from date_unixtime, or None without one
     kind: MessageKind
     sender_id: str | None  # raw prefixed id such as "user123" or "channel456"
     sender: str | None  # display name: "from", or "actor" for service messages
@@ -65,4 +67,25 @@ class ExportError(Exception):
 @dataclass(frozen=True, slots=True)
 class Export:
     owner_id: int | None
-    chats: list[Chat]
+    chats: list[Chat]  # "chats.list" then "left_chats.list", in file order
+    # Each chat's messages as `messages` hands them out, by chat id. Kept out of
+    # the repr, which would otherwise hold every message of the export.
+    _messages: dict[int, tuple[Message, ...]] = field(repr=False)
+
+    def messages(self, chat_id: int) -> Sequence[Message]:
+        """The messages of one chat in ascending `(at, id)` order, an entry without a time last; a chat the export does not hold has none."""
+        return self._messages.get(chat_id, ())
+
+    def message_count(self) -> int:
+        """How many message entries the export holds, left chats and repeated ids included."""
+        return sum(len(messages) for messages in self._messages.values())
+
+    def duplicate_id_counts(self) -> dict[int, int]:
+        """For each chat that repeats a message id, how many entries repeat one an earlier entry already has."""
+        counts: dict[int, int] = {}
+        for chat_id, messages in self._messages.items():
+            appearances = Counter(message.id for message in messages)
+            repeated = sum(number - 1 for number in appearances.values())
+            if repeated:
+                counts[chat_id] = repeated
+        return counts
