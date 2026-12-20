@@ -377,7 +377,7 @@ def test_the_model_is_shown_the_system_text_then_the_evidence_and_the_question(
     work = episode_in(WORK, message(1, "Can you send me the report?"))
     notes = episode_in(NOTES, message(5, "a note", chat_id=-100))
     graph = retrieved(graph_holding(notes, work), work, notes)
-    graph.replies = [draft("Answered.")]
+    graph.replies = [draft("Answered.", (123, 1))]
 
     ask(QUESTION, graph, settings_in(tmp_path))
 
