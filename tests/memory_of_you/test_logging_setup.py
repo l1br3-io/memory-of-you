@@ -9,7 +9,8 @@ from memory_of_you.logging_setup import setup_logging
 from memory_of_you.settings import AppSettings
 
 MARKER = "MARKER-personal-text-7b3e"
-LIBRARY_LOGGERS = ("graphiti_core", "openai", "httpx", "httpcore")
+LIBRARY_LOGGERS = ("graphiti_core", "openai", "httpx", "httpcore", "httpx2")
+HTTP_LOGGERS = ("openai", "httpx", "httpcore", "httpx2")
 
 
 class RecordingHandler(logging.Handler):
@@ -74,7 +75,7 @@ def test_a_graphiti_record_reaches_no_console_at_all(settings, capsys):
     assert capsys.readouterr().err == ""
 
 
-@pytest.mark.parametrize("name", ["openai", "httpx", "httpcore"])
+@pytest.mark.parametrize("name", HTTP_LOGGERS)
 def test_an_info_record_on_an_http_library_logger_does_not_reach_the_root_handler(
     name, settings, recording
 ):
