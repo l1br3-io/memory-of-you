@@ -86,6 +86,25 @@ def test_the_path_is_logged_without_its_query(api, caplog):
     assert line["path"] == "/api/nope"
 
 
+@pytest.mark.parametrize(
+    "break_", ["%0A", "%0D"], ids=["a line break", "a carriage return"]
+)
+def test_a_line_break_sent_in_the_path_does_not_make_a_second_line(api, caplog, break_):
+    # What any page the owner has open can ask for: a path that ends in a line
+    # the owner could take for one of the app's own.
+    forged = f"{break_}2026-12-21%2000:00:00,000%20INFO%20memory_of_you.ask.engine"
+
+    with caplog.at_level(logging.INFO, logger=LOGGER), api.serving() as client:
+        client.get(f"/api/nope{forged}")
+
+    (line,) = logged(caplog)  # one line, and the pattern lets no line break through
+    assert line["status"] == "404"
+    assert line["path"] == (
+        "/api/nope"  # as it arrived: encoded, and so with nothing that could end a line
+        + f"{break_}2026-12-21%2000%3A00%3A00%2C000%20INFO%20memory_of_you.ask.engine"
+    )
+
+
 # ---- Never a header value or a body ----
 
 

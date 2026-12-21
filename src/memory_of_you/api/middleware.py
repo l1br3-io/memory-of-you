@@ -2,6 +2,7 @@
 
 import logging
 import time
+from urllib.parse import quote
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -119,11 +120,14 @@ class Hardening:
             else:
                 await refused(scope, receive, send_hardened)
         finally:
-            # The method and the path without its query: never a header value, never a body.
+            # The method and the path without its query: never a header value,
+            # never a body. The path is written percent-encoded, as it arrived:
+            # the server hands it over decoded, and a `%0A` in it would else
+            # end the line and start one of the app's own.
             LOGGER.info(
                 "api.request method=%s path=%s status=%s seconds=%.3f",
                 scope["method"],
-                scope["path"],
+                quote(scope["path"], safe="/"),
                 status,
                 time.perf_counter() - started,
             )
