@@ -1,16 +1,30 @@
 """Tests for memory_of_you.logging_setup."""
 
+import copy
 import logging
+import logging.config
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import pytest
+import uvicorn.config
 
 from memory_of_you.logging_setup import setup_logging
 from memory_of_you.settings import AppSettings
 
 MARKER = "MARKER-personal-text-7b3e"
-LIBRARY_LOGGERS = ("graphiti_core", "openai", "httpx", "httpcore", "httpx2")
-HTTP_LOGGERS = ("openai", "httpx", "httpcore", "httpx2")
+LIBRARY_LOGGERS = (
+    "graphiti_core",
+    "openai",
+    "httpx",
+    "httpcore",
+    "httpx2",
+    "uvicorn.access",
+)
+# Each writes one INFO line a request goes by.
+HTTP_LOGGERS = ("openai", "httpx", "httpcore", "httpx2", "uvicorn.access")
+UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
 class RecordingHandler(logging.Handler):
@@ -55,6 +69,29 @@ def recording():
     handler = RecordingHandler()
     logging.getLogger().addHandler(handler)
     return handler
+
+
+@contextmanager
+def as_uvicorn_starts_a_server() -> Iterator[None]:
+    """Logging as uvicorn 0.58.0 leaves it when it starts a server: its access logger at INFO, with a handler of its own to stdout; put back on exit.
+
+    A server configures logging before the app's lifespan runs
+    `setup_logging`, so a test enters this first. A context manager and not
+    a fixture: a handler made while pytest sets a test up writes to a stream
+    pytest has closed by the time the test runs.
+    """
+    loggers = [logging.getLogger(name) for name in UVICORN_LOGGERS]
+    before = [
+        (logger.handlers[:], logger.level, logger.propagate) for logger in loggers
+    ]
+    logging.config.dictConfig(copy.deepcopy(uvicorn.config.LOGGING_CONFIG))
+    try:
+        yield
+    finally:
+        for logger, (handlers, level, propagate) in zip(loggers, before):
+            logger.handlers[:] = handlers
+            logger.setLevel(level)
+            logger.propagate = propagate
 
 
 def test_a_record_on_a_graphiti_logger_never_reaches_the_root_handler(
@@ -118,3 +155,20 @@ def test_no_handler_writes_a_file_and_a_second_call_adds_none(settings):
     assert len(added) == 1
     assert not isinstance(added[0], logging.FileHandler)
     assert logging.getLogger().handlers == before + added
+
+
+def test_uvicorns_access_line_does_not_reach_the_console(settings, capsys):
+    with as_uvicorn_starts_a_server():
+        setup_logging(settings)
+
+        # The line uvicorn writes for a request that carries a query.
+        logging.getLogger("uvicorn.access").info(
+            '%s - "%s %s HTTP/%s" %d',
+            "127.0.0.1:50000",
+            "GET",
+            f"/api/nope?question={MARKER}",
+            "1.1",
+            200,
+        )
+
+    assert capsys.readouterr() == ("", "")  # uvicorn's access line goes to stdout
