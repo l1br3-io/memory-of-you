@@ -3,9 +3,11 @@
 import time
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.routing import iter_route_contexts
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -187,6 +189,16 @@ def test_the_body_limit_comes_from_the_environment(monkeypatch):
     monkeypatch.setenv("MOY_MAX_BODY_BYTES", "1024")
 
     assert ApiSettings().max_body_bytes == 1024
+
+
+@pytest.mark.parametrize("value", ["0", "-1"], ids=["zero", "below zero"])
+def test_a_body_limit_that_cannot_work_fails_naming_the_field(monkeypatch, value):
+    monkeypatch.setenv("MOY_MAX_BODY_BYTES", value)
+
+    # Zero would refuse every body and start as if nothing were wrong; below
+    # zero is not a size at all, and the app would fall over as it is built.
+    with pytest.raises(ValidationError, match="max_body_bytes"):
+        ApiSettings()
 
 
 # ---- What just serve imports ----
