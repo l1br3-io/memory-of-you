@@ -1,11 +1,16 @@
-"""The middleware that makes a localhost API safe to run next to every other page in the browser: the host check, the security headers and the request log."""
+"""The middleware that makes a localhost API safe to run next to every other page in the browser: the host check, the body limit, the security headers and the request log."""
 
 import logging
 import time
 
+from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from memory_of_you.api.errors import INVALID_HOST_MESSAGE, error_response
+from memory_of_you.api.errors import (
+    INVALID_HOST_MESSAGE,
+    PAYLOAD_TOO_LARGE_MESSAGE,
+    error_response,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -39,17 +44,54 @@ def hostname(scope: Scope) -> str:
     return host.rsplit(":", 1)[0].lower()
 
 
+def body_size_declared(scope: Scope) -> int | None:
+    """How many bytes the request's `Content-Length` says the body holds; None without the header, or with one that is not a plain count."""
+    for name, value in scope["headers"]:
+        if name == b"content-length":
+            if not value.isdigit():
+                return None
+            try:
+                return int(value)
+            except ValueError:  # more digits than int() reads
+                return None
+    return None
+
+
+def refused_at_the_door(
+    scope: Scope, allowed_hosts: frozenset[str], max_body_bytes: int
+) -> JSONResponse | None:
+    """The refusal a request gets before any part of the app runs; None for one that goes in.
+
+    A foreign `Host` is refused first, whatever the body. Then a body that
+    declares more bytes than allowed, which is never read.
+    """
+    if hostname(scope) not in allowed_hosts:
+        return error_response(400, "INVALID_HOST", INVALID_HOST_MESSAGE)
+    declared = body_size_declared(scope)
+    if declared is not None and declared > max_body_bytes:
+        return error_response(413, "PAYLOAD_TOO_LARGE", PAYLOAD_TOO_LARGE_MESSAGE)
+    return None
+
+
 class Hardening:
     """The outermost layer of the app.
 
     No request reaches the router under a foreign `Host`, because any page
-    the browser has open could otherwise send one to 127.0.0.1. No response
-    leaves without the security headers, and every request is one log line.
+    the browser has open could otherwise send one to 127.0.0.1, nor with a
+    body that declares more bytes than allowed. No response leaves without
+    the security headers, and every request is one log line.
+
+    The declared size is refused here and not by FastAPI's `max_body_size` on
+    the app: that limit answers from outside this layer, with a plain-text
+    413 that has neither the envelope nor the security headers.
     """
 
-    def __init__(self, app: ASGIApp, allowed_hosts: tuple[str, ...]) -> None:
+    def __init__(
+        self, app: ASGIApp, allowed_hosts: tuple[str, ...], max_body_bytes: int
+    ) -> None:
         self.app = app
         self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
+        self.max_body_bytes = max_body_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -69,10 +111,12 @@ class Hardening:
             await send(message)
 
         try:
-            if hostname(scope) in self.allowed_hosts:
+            refused = refused_at_the_door(
+                scope, self.allowed_hosts, self.max_body_bytes
+            )
+            if refused is None:
                 await self.app(scope, receive, send_hardened)
             else:
-                refused = error_response(400, "INVALID_HOST", INVALID_HOST_MESSAGE)
                 await refused(scope, receive, send_hardened)
         finally:
             # The method and the path without its query: never a header value, never a body.

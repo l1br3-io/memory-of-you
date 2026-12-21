@@ -2,8 +2,16 @@
 
 import pytest
 
+from memory_of_you.api.middleware import body_size_declared
 from memory_of_you.ask import Answer, AskTimeout, RefusalReason
-from tests.memory_of_you.api.conftest import QUESTION, ScriptedEngine, envelope
+from tests.memory_of_you.api.conftest import (
+    BODY_LIMIT,
+    JSON,
+    QUESTION,
+    TOO_LARGE,
+    ScriptedEngine,
+    envelope,
+)
 from tests.memory_of_you.api.test_answers import A_GRAPH_ERROR, AN_ANSWER
 
 REFUSED_HOST = {
@@ -141,6 +149,98 @@ def test_the_allowed_hosts_are_the_settings(api):
     assert taken.status_code == 200
 
 
+# ---- A body over the limit ----
+
+
+def test_a_body_over_the_limit_is_refused_before_the_app_runs_and_the_engine_is_never_called(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving() as client:
+        response = client.post(
+            "/api/answers", content=b"x" * (3 * 1024 * 1024), headers=JSON
+        )
+
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert api.engine.calls == []
+
+
+@pytest.mark.parametrize(
+    "method, path, sent",
+    [
+        ("get", "/api/health", {}),
+        ("get", "/api/nope", {}),
+        ("post", "/api/answers", {"headers": {"content-type": "text/plain"}}),
+    ],
+    ids=["health", "an unknown path", "the ask path, not as JSON"],
+)
+def test_a_body_over_the_limit_is_refused_whatever_the_path_or_the_content_type(
+    api, method, path, sent
+):
+    body = {"content": b"x" * (BODY_LIMIT + 1)} | sent
+
+    with api.serving() as client:
+        response = client.request(method, path, **body)  # a GET carries a body too
+
+    assert (
+        response.status_code == 413
+    )  # routing never ran: an unknown path is not a 404
+    assert response.json() == TOO_LARGE
+
+
+def test_a_body_of_exactly_the_limit_goes_in_and_one_byte_more_is_refused(api):
+    with api.serving() as client:
+        taken = client.post("/api/answers", content=b"x" * BODY_LIMIT, headers=JSON)
+        refused = client.post(
+            "/api/answers", content=b"x" * (BODY_LIMIT + 1), headers=JSON
+        )
+
+    assert envelope(taken)["code"] == "VALIDATION_ERROR"  # read: too long a question
+    assert refused.status_code == 413
+
+
+def test_the_body_limit_is_the_settings(api):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving(api.settings(max_body_bytes=100)) as client:
+        refused = client.post("/api/answers", content=b"x" * 101, headers=JSON)
+        taken = client.post("/api/answers", json=QUESTION)
+
+    assert refused.json() == TOO_LARGE
+    assert taken.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "value, size",
+    [
+        (b"65537", 65537),
+        (b"0", 0),
+        (None, None),
+        (b"", None),
+        (b"not-a-number", None),
+        (b"-5", None),
+        (b"1_000", None),
+        (b"9" * 5000, None),
+    ],
+    ids=[
+        "a count",
+        "an empty body",
+        "no header",
+        "nothing in the header",
+        "not a count",
+        "below zero",
+        "a digit separator",
+        "more digits than int() reads",
+    ],
+)
+def test_the_declared_size_is_a_count_of_bytes_or_nothing(value, size):
+    headers = [] if value is None else [(b"content-length", value)]
+
+    assert body_size_declared({"headers": headers}) == size
+
+
 # ---- The security headers ----
 
 A_REFUSAL = Answer(
@@ -165,6 +265,14 @@ RESPONSES = [
         415,
     ),
     ("a 400", None, "get", "/api/health", {"headers": {"host": "evil.example"}}, 400),
+    (
+        "a 413",
+        None,
+        "post",
+        "/api/answers",
+        {"content": b"x" * (BODY_LIMIT + 1), "headers": JSON},
+        413,
+    ),
     ("a 504", AskTimeout(), "post", "/api/answers", {"json": QUESTION}, 504),
     ("a 503", A_GRAPH_ERROR, "post", "/api/answers", {"json": QUESTION}, 503),
     ("a 500", RuntimeError("marker"), "post", "/api/answers", {"json": QUESTION}, 500),

@@ -9,10 +9,14 @@ from fastapi.testclient import TestClient
 from memory_of_you.ask import AskError
 from tests.memory_of_you.api.conftest import (
     BASE_URL,
+    BODY_LIMIT,
+    JSON,
     QUESTION,
+    TOO_LARGE,
     ScriptedEngine,
     envelope,
 )
+from tests.memory_of_you.api.test_answers import AN_ANSWER
 
 INTERNAL_ERROR = {
     "code": "INTERNAL_ERROR",
@@ -59,6 +63,14 @@ FAILURES = [
         {"json": {"question": 5}},
         422,
         "VALIDATION_ERROR",
+    ),
+    (
+        "a body over the limit",
+        "post",
+        "/api/answers",
+        {"content": b"x" * (BODY_LIMIT + 1), "headers": JSON},
+        413,
+        "PAYLOAD_TOO_LARGE",
     ),
     ("an unknown route", "get", "/api/nope", {}, 404, "NOT_FOUND"),
     (
@@ -166,6 +178,35 @@ def test_nothing_of_an_invalid_request_is_repeated_in_the_response(api, sent, ec
     assert response.status_code == 422
     assert envelope(response)["code"] == "VALIDATION_ERROR"
     assert echoed not in response.text
+
+
+# ---- A body over the limit that declares no size ----
+
+
+def test_a_body_that_declares_no_size_is_the_413_envelope_once_over_the_limit(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving() as client:
+        # Content sent in chunks carries no Content-Length: the size is known
+        # only by counting the bytes as they arrive.
+        response = client.post(
+            "/api/answers", content=iter([b"x" * (BODY_LIMIT + 1)]), headers=JSON
+        )
+
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert api.engine.calls == []
+
+
+def test_a_body_that_declares_no_size_is_read_up_to_the_limit(api):
+    with api.serving() as client:
+        response = client.post(
+            "/api/answers", content=iter([b"x" * BODY_LIMIT]), headers=JSON
+        )
+
+    assert envelope(response)["code"] == "VALIDATION_ERROR"  # read whole
 
 
 def test_the_405_says_which_methods_the_path_answers(api):

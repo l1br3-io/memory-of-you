@@ -23,7 +23,7 @@ from memory_of_you.api.errors import (
     ApiError,
     ErrorBoundary,
     invalid_request,
-    not_found_or_wrong_method,
+    raised_by_framework,
     raised_by_us,
     sorted_by_ollama,
 )
@@ -171,14 +171,18 @@ def create_app(
         openapi_url=None,
         exception_handlers={
             ApiError: raised_by_us,
-            HTTPException: not_found_or_wrong_method,
+            HTTPException: raised_by_framework,
             RequestValidationError: invalid_request,
         },
     )
     app.add_middleware(ErrorBoundary)
     # Added after the boundary, so that it wraps it: a 500 made by the
     # boundary leaves with the security headers and gets its log line.
-    app.add_middleware(Hardening, allowed_hosts=settings.allowed_hosts)
+    app.add_middleware(
+        Hardening,
+        allowed_hosts=settings.allowed_hosts,
+        max_body_bytes=settings.max_body_bytes,
+    )
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
 
     @api.get("/health", response_model=HealthResponse)
@@ -195,7 +199,10 @@ def create_app(
             graph=graph,
         )
 
-    @api.post("/answers")
+    # The route counts the bytes it reads, so a body that declares no size, or
+    # too small a one, is cut off at the limit as well. Its 413 goes through
+    # `raised_by_framework` and so is the envelope.
+    @api.post("/answers", max_body_size=settings.max_body_bytes)
     async def answers(
         request: AnswerRequest, _media_type: None = Depends(json_only)
     ) -> Answered | Refused:

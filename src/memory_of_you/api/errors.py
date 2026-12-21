@@ -19,6 +19,7 @@ VALIDATION_ERROR_MESSAGE = "The request is not valid."
 UNSUPPORTED_MEDIA_TYPE_MESSAGE = "Send the request as JSON."
 ANSWER_TIMEOUT_MESSAGE = "The question took too long to answer."
 GRAPH_UNAVAILABLE_MESSAGE = "The graph could not answer. The server log says why."
+PAYLOAD_TOO_LARGE_MESSAGE = "The request is too large."
 INVALID_HOST_MESSAGE = "This server answers only on its own address."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
 
@@ -59,10 +60,8 @@ def sorted_by_ollama(status: OllamaStatus) -> ApiError:
     return ApiError(503, "GRAPH_UNAVAILABLE", GRAPH_UNAVAILABLE_MESSAGE)
 
 
-async def not_found_or_wrong_method(
-    request: Request, error: HTTPException
-) -> JSONResponse:
-    """The router's own 404 and 405, in the envelope and with the framework's `Allow` header.
+async def raised_by_framework(request: Request, error: HTTPException) -> JSONResponse:
+    """A failure the framework raised on its own, in the envelope: the router's 404 and 405, which keep the framework's `Allow` header, and the 413 of the route's body limit.
 
     Any other `HTTPException` is a status the contract does not list, so it is
     left to rise: the boundary reports it as the internal error it is.
@@ -73,6 +72,8 @@ async def not_found_or_wrong_method(
         return error_response(
             405, "METHOD_NOT_ALLOWED", METHOD_NOT_ALLOWED_MESSAGE, error.headers
         )
+    if error.status_code == 413:
+        return error_response(413, "PAYLOAD_TOO_LARGE", PAYLOAD_TOO_LARGE_MESSAGE)
     raise error
 
 

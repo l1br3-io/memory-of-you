@@ -5,7 +5,12 @@ import re
 
 import pytest
 
-from tests.memory_of_you.api.conftest import QUESTION, ScriptedEngine
+from tests.memory_of_you.api.conftest import (
+    BODY_LIMIT,
+    JSON,
+    QUESTION,
+    ScriptedEngine,
+)
 from tests.memory_of_you.api.test_answers import AN_ANSWER
 
 LOGGER = "memory_of_you.api.middleware"
@@ -57,6 +62,7 @@ def test_each_kind_of_answer_is_one_line_with_its_status(api, caplog):
 
     with caplog.at_level(logging.INFO, logger=LOGGER), api.serving() as client:
         client.post("/api/answers", json=QUESTION)
+        client.post("/api/answers", content=b"x" * (BODY_LIMIT + 1), headers=JSON)
         client.get("/api/nope")
         client.get("/api/health", headers={"host": "evil.example"})
         client.post("/api/health")
@@ -65,6 +71,7 @@ def test_each_kind_of_answer_is_one_line_with_its_status(api, caplog):
         (line["method"], line["path"], line["status"]) for line in logged(caplog)
     ] == [
         ("POST", "/api/answers", "500"),
+        ("POST", "/api/answers", "413"),
         ("GET", "/api/nope", "404"),
         ("GET", "/api/health", "400"),
         ("POST", "/api/health", "405"),
@@ -110,9 +117,14 @@ def test_a_question_a_query_and_the_headers_appear_in_no_record(api, caplog):
     "sent, status",
     [
         ({"json": {"question": MARKER * 60}}, "422"),  # 660 characters: over the limit
+        ({"content": MARKER.encode() * 6000, "headers": JSON}, "413"),  # over 64 KiB
         ({"json": {"question": f"When did {MARKER} move?"}}, "500"),
     ],
-    ids=["an invalid question", "an exception holding the question"],
+    ids=[
+        "an invalid question",
+        "a body over the limit",
+        "an exception holding the question",
+    ],
 )
 def test_nothing_of_a_failed_request_appears_in_no_record(api, caplog, sent, status):
     api.engine = ScriptedEngine(ValueError(f"failed on {MARKER}"))

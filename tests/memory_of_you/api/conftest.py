@@ -26,6 +26,11 @@ TAGS_PATH = "/api/tags"
 QUESTION = {
     "question": "When did Anna move to Lisbon?"
 }  # a request the endpoint accepts
+JSON = {"content-type": "application/json"}
+BODY_LIMIT = 64 * 1024  # the default of `max_body_bytes`
+TOO_LARGE = {
+    "error": {"code": "PAYLOAD_TOO_LARGE", "message": "The request is too large."}
+}
 UPPER_SNAKE = re.compile(r"[A-Z]+(?:_[A-Z]+)*")
 PAGE = "<!doctype html><title>Memory of You</title><h1>The built page</h1>"
 SCRIPT = "console.log('the built page')"

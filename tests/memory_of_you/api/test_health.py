@@ -174,12 +174,19 @@ def test_the_api_settings_default_to_the_contract():
     assert settings.web_dist == Path("web/dist")
     assert settings.health_timeout_seconds == 2.0
     assert settings.allowed_hosts == ("127.0.0.1", "localhost", "::1")
+    assert settings.max_body_bytes == 64 * 1024
 
 
 def test_allowed_hosts_come_from_the_environment(monkeypatch):
     monkeypatch.setenv("MOY_ALLOWED_HOSTS", '["localhost"]')
 
     assert ApiSettings().allowed_hosts == ("localhost",)
+
+
+def test_the_body_limit_comes_from_the_environment(monkeypatch):
+    monkeypatch.setenv("MOY_MAX_BODY_BYTES", "1024")
+
+    assert ApiSettings().max_body_bytes == 1024
 
 
 # ---- What just serve imports ----
