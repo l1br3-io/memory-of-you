@@ -20,10 +20,20 @@ LIBRARY_LOGGERS = (
     "httpx",
     "httpcore",
     "httpx2",
+    "httpcore2",
     "uvicorn.access",
 )
-# Each writes one INFO line a request goes by.
-HTTP_LOGGERS = ("openai", "httpx", "httpcore", "httpx2", "uvicorn.access")
+# Each writes a line a request goes by; httpcore2 is the transport under httpx2.
+HTTP_LOGGERS = (
+    "openai",
+    "httpx",
+    "httpcore",
+    "httpx2",
+    "httpcore2",
+    "uvicorn.access",
+)
+# Where httpcore2 traces each call, at DEBUG, on loggers of its own.
+HTTPCORE2_LOGGERS = ("httpcore2.http11", "httpcore2.http2", "httpcore2.connection")
 UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 
 
@@ -119,6 +129,21 @@ def test_an_info_record_on_an_http_library_logger_does_not_reach_the_root_handle
     setup_logging(settings)
 
     logging.getLogger(name).info(MARKER)
+
+    assert recording.records == []
+
+
+@pytest.mark.parametrize("name", HTTPCORE2_LOGGERS)
+def test_a_trace_line_of_the_transport_under_httpx2_stays_out_even_at_debug(
+    name, recording
+):
+    setup_logging(AppSettings(log_level="DEBUG"))
+
+    # The shape of the line httpcore2 writes for each call: the method, the
+    # response's status and headers. Nothing of a body, but a line per call.
+    logging.getLogger(name).debug(
+        "receive_response_headers.complete return_value=(b'HTTP/1.1', 200, b'OK', [])"
+    )
 
     assert recording.records == []
 

@@ -23,7 +23,15 @@ def setup_logging(settings: AppSettings) -> None:
     # no handler took is still printed by logging's lastResort handler.
     graphiti.propagate = False
     graphiti.setLevel(logging.CRITICAL + 1)
-    # Each writes one INFO line a request goes by: openai sends through httpx2,
-    # and uvicorn's access line carries the path with its query.
-    for name in ("openai", "httpx", "httpcore", "httpx2", "uvicorn.access"):
+    # Each writes a line a request goes by: openai sends through httpx2, whose
+    # transport httpcore2 traces each call at DEBUG, and uvicorn's access line
+    # carries the path with its query.
+    for name in (
+        "openai",
+        "httpx",
+        "httpcore",
+        "httpx2",
+        "httpcore2",
+        "uvicorn.access",
+    ):
         logging.getLogger(name).setLevel(logging.WARNING)
