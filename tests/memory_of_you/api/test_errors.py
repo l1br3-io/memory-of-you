@@ -183,16 +183,22 @@ def test_nothing_of_an_invalid_request_is_repeated_in_the_response(api, sent, ec
 # ---- A body over the limit that declares no size ----
 
 
+@pytest.mark.parametrize(
+    "content_type", ["application/json", "text/plain"], ids=["as JSON", "not as JSON"]
+)
 def test_a_body_that_declares_no_size_is_the_413_envelope_once_over_the_limit(
-    api,
+    api, content_type
 ):
     api.engine = ScriptedEngine(AN_ANSWER)
 
     with api.serving() as client:
         # Content sent in chunks carries no Content-Length: the size is known
-        # only by counting the bytes as they arrive.
+        # only by counting the bytes as they arrive. The count comes before
+        # the content type rule, so the body is too large whatever it claims.
         response = client.post(
-            "/api/answers", content=iter([b"x" * (BODY_LIMIT + 1)]), headers=JSON
+            "/api/answers",
+            content=iter([b"x" * (BODY_LIMIT + 1)]),
+            headers={"content-type": content_type},
         )
 
     assert response.status_code == 413
