@@ -1,5 +1,7 @@
 """Tests for memory_of_you.api.middleware: a foreign Host is refused before routing, and every response carries the security headers."""
 
+import json
+
 import pytest
 
 from memory_of_you.api.middleware import body_size_declared
@@ -168,6 +170,25 @@ def test_a_body_over_the_limit_is_refused_before_the_app_runs_and_the_engine_is_
 
 
 @pytest.mark.parametrize(
+    "content",
+    [b"x" * (BODY_LIMIT + 1), iter([b"x" * (BODY_LIMIT + 1)])],
+    ids=["a size declared over the limit", "no size declared"],
+)
+def test_a_foreign_host_is_refused_before_the_size_of_the_body_is_looked_at(
+    api, content
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving() as client:
+        response = client.post(
+            "/api/answers", content=content, headers=JSON | {"host": "evil.example"}
+        )
+
+    assert response.json() == REFUSED_HOST  # and not TOO_LARGE
+    assert api.engine.calls == []
+
+
+@pytest.mark.parametrize(
     "method, path, sent",
     [
         ("get", "/api/health", {}),
@@ -197,19 +218,30 @@ def test_a_body_of_exactly_the_limit_goes_in_and_one_byte_more_is_refused(api):
             "/api/answers", content=b"x" * (BODY_LIMIT + 1), headers=JSON
         )
 
-    assert envelope(taken)["code"] == "VALIDATION_ERROR"  # read: too long a question
+    assert (
+        envelope(taken)["code"] == "VALIDATION_ERROR"
+    )  # read whole: 64 KiB of x is not JSON
     assert refused.status_code == 413
 
 
-def test_the_body_limit_is_the_settings(api):
+def test_the_body_limit_is_the_settings_at_the_door_and_on_the_route(api):
     api.engine = ScriptedEngine(AN_ANSWER)
+    # A valid request of exactly 100 bytes; JSON lets blank follow the value.
+    question = json.dumps(QUESTION).ljust(100).encode()
 
     with api.serving(api.settings(max_body_bytes=100)) as client:
-        refused = client.post("/api/answers", content=b"x" * 101, headers=JSON)
+        at_the_door = client.post("/api/answers", content=b"x" * 101, headers=JSON)
+        on_the_route = client.post(
+            "/api/answers", content=iter([b"x" * 101]), headers=JSON
+        )
+        read_whole = client.post("/api/answers", content=iter([question]), headers=JSON)
         taken = client.post("/api/answers", json=QUESTION)
 
-    assert refused.json() == TOO_LARGE
+    assert at_the_door.json() == TOO_LARGE
+    assert on_the_route.json() == TOO_LARGE  # the envelope and not a plain-text 413
+    assert read_whole.status_code == 200  # the count lets exactly the limit through
     assert taken.status_code == 200
+    assert api.engine.calls == [QUESTION["question"]] * 2
 
 
 @pytest.mark.parametrize(
@@ -266,11 +298,19 @@ RESPONSES = [
     ),
     ("a 400", None, "get", "/api/health", {"headers": {"host": "evil.example"}}, 400),
     (
-        "a 413",
+        "a 413, refused at the door",
         None,
         "post",
         "/api/answers",
         {"content": b"x" * (BODY_LIMIT + 1), "headers": JSON},
+        413,
+    ),
+    (
+        "a 413, counted on the route",
+        None,
+        "post",
+        "/api/answers",
+        {"content": iter([b"x" * (BODY_LIMIT + 1)]), "headers": JSON},
         413,
     ),
     ("a 504", AskTimeout(), "post", "/api/answers", {"json": QUESTION}, 504),

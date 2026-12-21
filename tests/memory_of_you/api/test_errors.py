@@ -3,8 +3,11 @@
 import logging
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 from memory_of_you.ask import AskError
 from tests.memory_of_you.api.conftest import (
@@ -183,22 +186,64 @@ def test_nothing_of_an_invalid_request_is_repeated_in_the_response(api, sent, ec
 # ---- A body over the limit that declares no size ----
 
 
+def test_content_sent_in_chunks_declares_no_size():
+    """What the tests of this section stand on: the test client sends content given as an iterator in chunks, with no `Content-Length` for the door to read."""
+
+    def declared(request: Request) -> JSONResponse:
+        return JSONResponse(
+            {
+                "content-length": request.headers.get("content-length"),
+                "transfer-encoding": request.headers.get("transfer-encoding"),
+            }
+        )
+
+    echo = Starlette(routes=[Route("/echo", declared, methods=["POST"])])
+    with TestClient(echo, base_url=BASE_URL) as client:
+        sent = client.post("/echo", content=iter([b"x" * 10])).json()
+
+    assert sent == {"content-length": None, "transfer-encoding": "chunked"}
+
+
 @pytest.mark.parametrize(
-    "content_type", ["application/json", "text/plain"], ids=["as JSON", "not as JSON"]
+    "headers",
+    [
+        JSON,
+        {"content-type": "text/plain"},
+        {"content-type": "multipart/form-data; boundary=x"},
+        {},
+    ],
+    ids=["as JSON", "not as JSON", "as a form", "with no content type at all"],
 )
 def test_a_body_that_declares_no_size_is_the_413_envelope_once_over_the_limit(
-    api, content_type
+    api, headers
 ):
     api.engine = ScriptedEngine(AN_ANSWER)
 
     with api.serving() as client:
-        # Content sent in chunks carries no Content-Length: the size is known
-        # only by counting the bytes as they arrive. The count comes before
-        # the content type rule, so the body is too large whatever it claims.
+        # The size is known only by counting the bytes as they arrive. The
+        # count comes before the content type rule, so the body is too large
+        # whatever it claims to be.
+        response = client.post(
+            "/api/answers", content=iter([b"x" * (BODY_LIMIT + 1)]), headers=headers
+        )
+
+    assert response.status_code == 413
+    assert response.json() == TOO_LARGE
+    assert api.engine.calls == []
+
+
+def test_a_body_that_declares_less_than_it_holds_is_cut_off_at_the_limit(api):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving() as client:
+        # The count trusts no header: the body says ten bytes and holds more
+        # than the limit. A server that frames its requests rightly never
+        # delivers more than the header says; the count is what holds if one
+        # does.
         response = client.post(
             "/api/answers",
-            content=iter([b"x" * (BODY_LIMIT + 1)]),
-            headers={"content-type": content_type},
+            content=b"x" * (BODY_LIMIT + 1),
+            headers=JSON | {"content-length": "10"},
         )
 
     assert response.status_code == 413

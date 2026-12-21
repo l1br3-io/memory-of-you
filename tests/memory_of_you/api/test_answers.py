@@ -12,6 +12,8 @@ import pytest
 from memory_of_you.ask import Answer, AskTimeout, Citation, RefusalReason
 from memory_of_you.graph import GraphError
 from tests.memory_of_you.api.conftest import (
+    BODY_LIMIT,
+    JSON,
     QUESTION,
     FakeOllama,
     ScriptedEngine,
@@ -222,13 +224,31 @@ def test_health_is_not_stored(api):
             "/api/answers",
             {"content": BODY, "headers": {"content-type": "text/plain"}},
         ),
+        (
+            "post",
+            "/api/answers",
+            {"content": b"x" * (BODY_LIMIT + 1), "headers": JSON},
+        ),
+        (
+            "post",
+            "/api/answers",
+            {"content": iter([b"x" * (BODY_LIMIT + 1)]), "headers": JSON},
+        ),
     ],
-    ids=["a 404 under the API", "a 405", "a 422", "a 415"],
+    ids=[
+        "a 404 under the API",
+        "a 405",
+        "a 422",
+        "a 415",
+        "a 413, refused at the door",
+        "a 413, counted on the route",
+    ],
 )
 def test_an_error_under_the_api_is_not_stored(api, method, path, sent):
     with api.serving() as client:
         response = getattr(client, method)(path, **sent)
 
+    assert response.status_code != 200  # each row is an error
     assert response.headers["cache-control"] == "no-store"
 
 

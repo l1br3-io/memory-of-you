@@ -137,11 +137,16 @@ def test_a_question_a_query_and_the_headers_appear_in_no_record(api, caplog):
     [
         ({"json": {"question": MARKER * 60}}, "422"),  # 660 characters: over the limit
         ({"content": MARKER.encode() * 6000, "headers": JSON}, "413"),  # over 64 KiB
+        (
+            {"content": iter([MARKER.encode() * 6000]), "headers": JSON},
+            "413",
+        ),  # over 64 KiB, with no size declared
         ({"json": {"question": f"When did {MARKER} move?"}}, "500"),
     ],
     ids=[
         "an invalid question",
         "a body over the limit",
+        "a body over the limit that declares no size",
         "an exception holding the question",
     ],
 )
