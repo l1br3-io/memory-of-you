@@ -436,6 +436,48 @@ def test_a_real_run_reports_the_storage_form_the_graph_reports(tmp_path):
     assert report.storage_form == "directory"
 
 
+# ---- The episode limits ----
+
+
+def test_a_run_under_other_episode_limits_is_refused_before_any_graph_call(
+    tmp_path,
+):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(planted(45)))
+    graph = FakeGraph()
+    real_run(export_dir, settings_in(data), graph)
+    journal_file = data / "ingest.db"
+    written = read(journal_file, ROWS)
+
+    with pytest.raises(IngestError) as refused:
+        real_run(export_dir, settings_in(data, episode_max_messages=10), NoGraph())
+
+    assert refused.value.code == "LIMITS_CHANGED"
+    assert str(journal_file) in refused.value.hint
+    assert str(data / "graph.rl") in refused.value.hint
+    assert read(journal_file, ROWS) == written
+
+
+def test_after_a_refused_run_the_journal_s_own_limits_pick_up_where_it_stopped(
+    tmp_path,
+):
+    data = tmp_path / "data"
+    export_dir = write_export(tmp_path, one_chat(planted(45)))
+    settings = settings_in(data)
+    graph = FakeGraph()
+    first = real_run(export_dir, settings, graph)
+    with pytest.raises(IngestError) as refused:
+        real_run(export_dir, settings_in(data, episode_max_messages=10), NoGraph())
+    assert refused.value.code == "LIMITS_CHANGED"
+    graph.calls.clear()
+
+    third = real_run(export_dir, settings, graph)
+
+    assert graph.calls == []
+    assert third == first
+    assert third.is_reconciled is True
+
+
 # ---- Resuming, failing and trying again ----
 
 FAILED = "GRAPH_WRITE_FAILED"
@@ -628,3 +670,21 @@ def test_no_log_record_or_output_line_carries_a_marker_after_a_run(
         assert marker not in caplog.text
         assert marker not in output.out
         assert marker not in output.err
+
+
+def test_no_marker_reaches_the_refusal_of_a_run_under_other_episode_limits(tmp_path):
+    export_dir = write_export(tmp_path, one_chat(planted(45)))
+    data = tmp_path / "data"
+    graph = FakeGraph()
+    real_run(export_dir, settings_in(data), graph)
+
+    # The markers were there to leak: each is in what the graph was given.
+    assert all(
+        marker in call.body for call in graph.calls for marker in fixtures.MARKERS
+    )
+    with pytest.raises(IngestError) as refused:
+        real_run(export_dir, settings_in(data, episode_max_messages=10), NoGraph())
+
+    for marker in fixtures.MARKERS:
+        assert marker not in refused.value.message
+        assert marker not in refused.value.hint

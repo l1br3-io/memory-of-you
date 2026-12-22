@@ -194,6 +194,54 @@ def test_a_journal_of_another_export_exits_2(tmp_path, capsys, pre_flight):
     ]
 
 
+def test_a_journal_written_under_other_episode_limits_exits_2(
+    tmp_path, capsys, pre_flight, monkeypatch
+):
+    export_dir = write_export(tmp_path, two_chats())
+    assert main([str(export_dir)]) == 0
+    capsys.readouterr()
+    sent = list(pre_flight.graph.calls)
+    monkeypatch.setenv("MOY_EPISODE_MAX_MESSAGES", "10")
+
+    code = main([str(export_dir)])
+
+    assert code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.splitlines() == [
+        (
+            "moy-ingest: The journal was written under 20 messages, 4000 characters,"
+            " 24 hours, and this run's are 10 messages, 4000 characters, 24 hours"
+        ),
+        (
+            f"Hint: Remove {tmp_path / 'data' / 'ingest.db'} and"
+            f" {tmp_path / 'data' / 'graph.rl'} to start over, or run again with"
+            " the limits the journal was written under"
+        ),
+    ]
+    assert pre_flight.graph.calls == sent
+
+
+def test_after_a_refused_run_the_command_line_takes_the_journal_s_limits_again(
+    tmp_path, capsys, pre_flight, monkeypatch
+):
+    export_dir = write_export(tmp_path, two_chats())
+    assert main([str(export_dir)]) == 0
+    monkeypatch.setenv("MOY_EPISODE_MAX_MESSAGES", "10")
+    assert main([str(export_dir)]) == 2
+    monkeypatch.delenv("MOY_EPISODE_MAX_MESSAGES")
+    capsys.readouterr()
+    sent = len(pre_flight.graph.calls)
+
+    code = main([str(export_dir)])
+
+    assert code == 0
+    assert capsys.readouterr().out.endswith(
+        "Reconciled: yes, 52 messages in 4 episodes\n"
+    )
+    assert len(pre_flight.graph.calls) == sent
+
+
 def test_a_graph_that_cannot_be_opened_exits_2(tmp_path, capsys, pre_flight):
     export_dir = write_export(tmp_path, two_chats())
     pre_flight.open_error = GraphError(

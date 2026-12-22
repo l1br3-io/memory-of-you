@@ -35,9 +35,9 @@ def no_moy_variables(monkeypatch):
             monkeypatch.delenv(name)
 
 
-def settings_in(data_dir: Path) -> IngestSettings:
-    """The ingest settings for a data directory, everything else at its default."""
-    return IngestSettings(data_dir=data_dir)
+def settings_in(data_dir: Path, **overrides) -> IngestSettings:
+    """The ingest settings for a data directory, everything else at its default unless `overrides` say otherwise."""
+    return IngestSettings(data_dir=data_dir, **overrides)
 
 
 def plan(number: int, chat_id: int = 123) -> EpisodePlan:
@@ -203,6 +203,142 @@ def test_a_fingerprint_is_made_of_the_export_file_and_its_counts(tmp_path):
     os.utime(result, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
     assert (
         export_fingerprint(tmp_path, export) != f"{stat.st_size}:{stat.st_mtime_ns}:1:1"
+    )
+
+
+# ---- The episode limits ----
+
+
+def test_the_limits_are_stored_in_meta_and_the_same_limits_open_again(tmp_path):
+    with open_journal(settings_in(tmp_path), FINGERPRINT):
+        pass
+
+    assert rows(
+        tmp_path / "ingest.db",
+        "SELECT value FROM meta WHERE key = 'episode_limits'",
+    ) == [("20:4000:24",)]
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_chat(WORK, 1, 1)
+
+
+def test_a_journal_written_under_other_episode_limits_is_refused_and_nothing_is_written(
+    tmp_path,
+):
+    settings = settings_in(tmp_path)
+    with open_journal(settings, FINGERPRINT):
+        pass
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(
+            settings_in(
+                tmp_path,
+                episode_max_messages=10,
+                episode_max_chars=2000,
+                episode_max_gap_hours=6,
+            ),
+            FINGERPRINT,
+        )
+
+    assert refused.value.code == "LIMITS_CHANGED"
+    assert refused.value.message == (
+        "The journal was written under 20 messages, 4000 characters, 24 hours,"
+        " and this run's are 10 messages, 2000 characters, 6 hours"
+    )
+    assert refused.value.hint == (
+        f"Remove {tmp_path / 'ingest.db'} and {tmp_path / 'graph.rl'}"
+        " to start over, or run again with the limits the journal was written under"
+    )
+    assert rows(
+        tmp_path / "ingest.db",
+        "SELECT value FROM meta WHERE key = 'episode_limits'",
+    ) == [("20:4000:24",)]
+
+
+@pytest.mark.parametrize(
+    "limit", ["episode_max_messages", "episode_max_chars", "episode_max_gap_hours"]
+)
+def test_each_episode_limit_alone_keeps_the_journal_to_the_run_that_wrote_it(
+    tmp_path, limit
+):
+    with open_journal(settings_in(tmp_path), FINGERPRINT):
+        pass
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings_in(tmp_path, **{limit: 1}), FINGERPRINT)
+
+    assert refused.value.code == "LIMITS_CHANGED"
+
+
+def test_a_setting_that_is_no_episode_limit_does_not_keep_the_journal_to_a_run(
+    tmp_path,
+):
+    with open_journal(settings_in(tmp_path), FINGERPRINT):
+        pass
+
+    with open_journal(settings_in(tmp_path, max_attempts=5), FINGERPRINT) as journal:
+        journal.record_chat(WORK, 1, 1)
+
+    assert rows(
+        tmp_path / "ingest.db",
+        "SELECT value FROM meta WHERE key = 'episode_limits'",
+    ) == [("20:4000:24",)]
+
+
+def test_an_older_journal_with_no_episode_takes_the_run_s_limits(tmp_path):
+    # A journal from before the limits were pinned: its row is removed by hand.
+    with open_journal(settings_in(tmp_path), FINGERPRINT):
+        pass
+    older = writer(tmp_path / "ingest.db")
+    older.execute("DELETE FROM meta WHERE key = 'episode_limits'")
+    older.close()
+
+    with open_journal(
+        settings_in(tmp_path, episode_max_messages=10), FINGERPRINT
+    ) as journal:
+        journal.record_chat(WORK, 1, 1)
+
+    assert rows(
+        tmp_path / "ingest.db",
+        "SELECT value FROM meta WHERE key = 'episode_limits'",
+    ) == [("10:4000:24",)]
+
+
+def test_an_older_journal_with_an_episode_is_refused(tmp_path):
+    # It cannot say which limits it was written under.
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_episodes([plan(1)])
+    older = writer(tmp_path / "ingest.db")
+    older.execute("DELETE FROM meta WHERE key = 'episode_limits'")
+    older.close()
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings_in(tmp_path), FINGERPRINT)
+
+    assert refused.value.code == "LIMITS_CHANGED"
+    assert refused.value.message == (
+        "The journal was written under limits it does not record,"
+        " and this run's are 20 messages, 4000 characters, 24 hours"
+    )
+    assert refused.value.hint == (
+        f"Remove {tmp_path / 'ingest.db'} and {tmp_path / 'graph.rl'} to start over"
+    )
+
+
+def test_a_journal_whose_limits_read_as_no_three_numbers_is_refused(tmp_path):
+    # The journal file is a trust boundary: a row edited by hand is still refused.
+    with open_journal(settings_in(tmp_path), FINGERPRINT) as journal:
+        journal.record_episodes([plan(1)])
+    by_hand = writer(tmp_path / "ingest.db")
+    by_hand.execute("UPDATE meta SET value = 'edited' WHERE key = 'episode_limits'")
+    by_hand.close()
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings_in(tmp_path), FINGERPRINT)
+
+    assert refused.value.code == "LIMITS_CHANGED"
+    assert refused.value.message == (
+        "The journal was written under edited,"
+        " and this run's are 20 messages, 4000 characters, 24 hours"
     )
 
 

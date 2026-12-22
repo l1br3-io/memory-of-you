@@ -18,6 +18,9 @@ SCHEMA_VERSION = "1"
 # One run uses the journal at a time. A second one holding it is refused, not waited for.
 LOCK_WAIT_SECONDS = 0.2
 FINGERPRINT_KEY = "export_fingerprint"
+# The episode limits of the run that made the journal, "<messages>:<characters>:<hours>".
+# A journal written under other limits holds another plan, so such a run is refused.
+LIMITS_KEY = "episode_limits"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -48,7 +51,7 @@ CREATE TABLE IF NOT EXISTS episodes (
 
 
 class IngestError(MoyError):
-    """An error of an ingest run: `EXPORT_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
+    """An error of an ingest run: `EXPORT_CHANGED`, `LIMITS_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
 
 
 def export_fingerprint(export_dir: Path, export: Export) -> str:
@@ -192,26 +195,39 @@ class Journal:
 
 
 def open_journal(settings: IngestSettings, fingerprint: str) -> Journal:
-    """The journal for one export at `settings.journal_file`, made on first use: another export's raises `EXPORT_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`."""
+    """The journal for one export at `settings.journal_file`, made on first use under the episode limits of that run: another export's raises `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`."""
     path = settings.journal_file
+    limits = _limits(settings)
     connection: sqlite3.Connection | None = None
     stored = None
+    stored_limits = None
     failure = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(path, timeout=LOCK_WAIT_SECONDS)
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA)
-        with connection:
-            connection.executemany(
-                "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-                [(FINGERPRINT_KEY, fingerprint), ("schema_version", SCHEMA_VERSION)],
-            )
-        stored = _stored_fingerprint(connection)
+        if _stored(connection, LIMITS_KEY) is None and _holds_episodes(connection):
+            # Made before the limits were pinned, so it cannot say which it was written under.
+            failure = _other_limits(settings, None, limits)
+        else:
+            with connection:
+                connection.executemany(
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+                    [
+                        (FINGERPRINT_KEY, fingerprint),
+                        ("schema_version", SCHEMA_VERSION),
+                        (LIMITS_KEY, limits),
+                    ],
+                )
+            stored = _stored(connection, FINGERPRINT_KEY)
+            stored_limits = _stored(connection, LIMITS_KEY)
     except (OSError, sqlite3.Error):
         failure = _unavailable(path)
     if failure is None and stored != fingerprint:
         failure = _changed(settings)
+    if failure is None and stored_limits != limits:
+        failure = _other_limits(settings, stored_limits, limits)
     if failure is not None:
         if connection is not None:
             connection.close()
@@ -219,11 +235,32 @@ def open_journal(settings: IngestSettings, fingerprint: str) -> Journal:
     return Journal(connection, path)
 
 
-def _stored_fingerprint(connection: sqlite3.Connection) -> str:
-    row = connection.execute(
-        "SELECT value FROM meta WHERE key = ?", (FINGERPRINT_KEY,)
-    ).fetchone()
-    return str(row[0])
+def _stored(connection: sqlite3.Connection, key: str) -> str | None:
+    """A value of `meta`, or `None` when the journal holds no such key."""
+    row = connection.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def _holds_episodes(connection: sqlite3.Connection) -> bool:
+    found = connection.execute("SELECT EXISTS (SELECT 1 FROM episodes)").fetchone()
+    return bool(found[0])
+
+
+def _limits(settings: IngestSettings) -> str:
+    """The three settings a plan is cut by, as the journal keeps them."""
+    return (
+        f"{settings.episode_max_messages}:{settings.episode_max_chars}"
+        f":{settings.episode_max_gap_hours}"
+    )
+
+
+def _readable(limits: str) -> str:
+    """The limits as an owner reads them; anything else, as the journal holds it."""
+    parts = limits.split(":")
+    if len(parts) != 3:
+        return limits
+    messages, chars, hours = parts
+    return f"{messages} messages, {chars} characters, {hours} hours"
 
 
 def _now() -> str:
@@ -243,4 +280,25 @@ def _changed(settings: IngestSettings) -> IngestError:
         "EXPORT_CHANGED",
         "The journal belongs to another export",
         f"Remove {settings.journal_file} and {settings.graph_file} to start over",
+    )
+
+
+def _other_limits(
+    settings: IngestSettings, written_under: str | None, limits: str
+) -> IngestError:
+    """`LIMITS_CHANGED` (owner ruling 2026-12-23): the journal was written under other episode limits, or under ones it does not record."""
+    under = (
+        "limits it does not record"
+        if written_under is None
+        else _readable(written_under)
+    )
+    again = (
+        ""
+        if written_under is None
+        else ", or run again with the limits the journal was written under"
+    )
+    return IngestError(
+        "LIMITS_CHANGED",
+        f"The journal was written under {under}, and this run's are {_readable(limits)}",
+        f"Remove {settings.journal_file} and {settings.graph_file} to start over{again}",
     )
