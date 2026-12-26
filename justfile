@@ -99,3 +99,7 @@ ingest *args:
 # Serve the app locally (requires Ollama running for full behavior).
 serve host='127.0.0.1' port='8000':
     uv run uvicorn memory_of_you.api.app:app --host {{host}} --port {{port}}
+
+# Open the app in the default browser (requires the server running).
+open host='127.0.0.1' port='8000':
+    uv run moy-open --host {{host}} --port {{port}}
