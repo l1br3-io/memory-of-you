@@ -1,5 +1,6 @@
 // Everything the page knows about the server. Each call resolves to a value
 // for every outcome, a reply that cannot be read included, and never throws.
+import { authorization, dropToken } from './session'
 import type {
   AnswerReply,
   ApiError,
@@ -45,22 +46,41 @@ function isOneOf<T extends string>(value: unknown, values: readonly T[]): value 
   return isText(value) && values.includes(value as T)
 }
 
-// One request: resolves to the JSON body, or to the failure that stopped it.
-async function request(path: string, init: RequestInit): Promise<{ body: unknown } | Failure> {
+// What a call brings to a request: its headers as a record, so that the one
+// holding the token is set beside them.
+interface Init extends Omit<RequestInit, 'headers'> {
+  headers?: Record<string, string>
+}
+
+// One request, carrying the token the page holds. It resolves to the JSON
+// body, or to the failure that stopped it. A reply that says UNAUTHORIZED has
+// shown the stored token worth nothing, and the page stops holding it.
+async function request(path: string, { headers, ...init }: Init): Promise<{ body: unknown } | Failure> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
   try {
-    const response = await fetch(path, { ...init, signal: controller.signal })
+    const response = await fetch(path, {
+      ...init,
+      headers: { ...authorization(), ...headers },
+      signal: controller.signal,
+    })
+    let body: unknown
     try {
-      return { body: await response.json() }
+      body = await response.json()
     } catch {
       return controller.signal.aborted ? { kind: 'timeout' } : UNREADABLE
     }
+    if (unauthorized(body)) dropToken()
+    return { body }
   } catch {
     return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network' }
   } finally {
     clearTimeout(timer)
   }
+}
+
+function unauthorized(body: unknown): boolean {
+  return isRecord(body) && isRecord(body.error) && body.error.code === 'UNAUTHORIZED'
 }
 
 function citation(value: unknown): Citation | null {

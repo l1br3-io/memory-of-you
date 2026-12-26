@@ -1,6 +1,11 @@
 import { checkHealth, postQuestion } from './api'
+import { TOKEN_KEY } from './session'
 
 const QUESTION = 'When did Anna move to Lisbon?'
+const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
+const UNAUTHORIZED = {
+  error: { code: 'UNAUTHORIZED', message: 'The request carries no valid caller token.' },
+}
 
 const answeredBody = {
   status: 'ANSWERED',
@@ -52,6 +57,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
+  sessionStorage.clear()
 })
 
 describe('postQuestion', () => {
@@ -225,5 +231,85 @@ describe('checkHealth', () => {
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
 
     await expect(checkHealth()).resolves.toEqual({ kind: 'network' })
+  })
+})
+
+describe('the token the page holds', () => {
+  // A token the page holds, as a trade leaves it in sessionStorage.
+  function holdAToken(token = TOKEN) {
+    sessionStorage.setItem(TOKEN_KEY, token)
+  }
+
+  test('the request for health carries the token, and nothing else new', async () => {
+    holdAToken()
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        status: 'OK',
+        version: '0.1.0',
+        ollama: { state: 'REACHABLE', missingModels: [] },
+        graph: { state: 'READY', storageForm: 'file' },
+      }),
+    )
+
+    await checkHealth()
+
+    const [path, init] = fetchMock.mock.calls[0]
+    expect(path).toBe('/api/health')
+    // The request as it was, with one header more: its keys are the same.
+    expect(Object.keys(init ?? {}).sort()).toEqual(['headers', 'method', 'signal'])
+    expect(init?.method).toBe('GET')
+    expect(init?.headers).toEqual({ Authorization: `Bearer ${TOKEN}` })
+  })
+
+  test('the request for a question carries the token beside what it carried before, and the token is in no body', async () => {
+    holdAToken()
+    fetchMock.mockResolvedValue(jsonResponse(answeredBody))
+
+    await postQuestion(QUESTION)
+
+    const [path, init] = fetchMock.mock.calls[0]
+    expect(path).toBe('/api/answers')
+    expect(Object.keys(init ?? {}).sort()).toEqual(['body', 'headers', 'method', 'signal'])
+    expect(init?.method).toBe('POST')
+    expect(init?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TOKEN}`,
+    })
+    expect(init?.body).toBe(JSON.stringify({ question: QUESTION }))
+  })
+
+  test('with no token held, a request carries no Authorization header', async () => {
+    expect(sessionStorage.length).toBe(0)
+    fetchMock.mockResolvedValue(jsonResponse(answeredBody))
+
+    await postQuestion(QUESTION)
+
+    expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ 'Content-Type': 'application/json' })
+  })
+
+  test.each([
+    ['the health check', () => checkHealth()],
+    ['a question', () => postQuestion(QUESTION)],
+  ] as const)('a reply to %s with the code UNAUTHORIZED removes the stored token', async (_case, request) => {
+    holdAToken()
+    fetchMock.mockResolvedValue(jsonResponse(UNAUTHORIZED, 401))
+
+    await request()
+
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  test('a reply with another code leaves the stored token where it is, a 401 too', async () => {
+    holdAToken()
+    fetchMock.mockResolvedValue(
+      jsonResponse(
+        { error: { code: 'INVALID_TICKET', message: 'The ticket is not valid.' } },
+        401,
+      ),
+    )
+
+    await checkHealth()
+
+    expect(sessionStorage.getItem(TOKEN_KEY)).toBe(TOKEN)
   })
 })
