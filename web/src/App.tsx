@@ -1,14 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
 import { checkHealth, postQuestion } from './api'
 import { AnswerView } from './components/AnswerView'
+import { LockedView } from './components/LockedView'
 import { QuestionForm } from './components/QuestionForm'
 import { RefusalView } from './components/RefusalView'
 import { StatusBanner, type Status } from './components/StatusBanner'
+import { openSession, sessionAtLoad, type Session } from './session'
 import type { AnswerBody, AskResult, Failure, HealthResult, Refusal } from './types'
 
 // The server takes 1 to 500 characters, after trimming. The form holds to it;
 // this stands behind it for a value that arrives another way.
 const LIMIT = 500
+
+// What the page is to the one who opened it: opening, while a ticket is
+// traded; then open, with a token, or locked, without one.
+type Access = 'opening' | Session['state']
 
 // The five states of a question.
 type Screen =
@@ -29,6 +35,12 @@ function screenOf(result: AskResult): Screen {
   }
 }
 
+// A reply that says UNAUTHORIZED has shown the page's token worth nothing:
+// api.ts has dropped the stored one, and the page locks.
+function unauthorized(result: AskResult | HealthResult): boolean {
+  return result.kind === 'error' && result.code === 'UNAUTHORIZED'
+}
+
 // The banner of the dependencies: nothing when they are ready.
 function bannerOf(result: HealthResult): Status | null {
   if (result.kind !== 'health') return { kind: 'failed', failure: result }
@@ -36,6 +48,9 @@ function bannerOf(result: HealthResult): Status | null {
 }
 
 export default function App() {
+  // Known at the first render, and without a request: with a ticket in the
+  // address the page is opening; with a token in the tab, it is open.
+  const [access, setAccess] = useState<Access>(sessionAtLoad)
   const [screen, setScreen] = useState<Screen>({ state: 'idle' })
   const [banner, setBanner] = useState<Status | null>(null)
   // Each submission takes a number. A reply is shown only while its number is
@@ -43,17 +58,34 @@ export default function App() {
   const latest = useRef(0)
   const lastQuestion = useRef('')
   const result = useRef<HTMLDivElement>(null)
+  // The one trade of the page. Development mounts the page twice (StrictMode,
+  // in main.tsx), and a ticket is redeemed once: a second trade would be
+  // refused, and lock the page. Both mounts wait on this one.
+  const opening = useRef<Promise<Session> | null>(null)
 
-  // The dependencies are read once on load: what is down is named in a banner
-  // above the form, nothing is shown when all is ready.
+  // With a ticket in the address, the page waits on its trade: until the
+  // trade has ended there is no form, and no request but the trade.
   useEffect(() => {
-    void checkHealth().then((result) => setBanner(bannerOf(result)))
-  }, [])
+    if (access !== 'opening') return
+    opening.current ??= openSession()
+    void opening.current.then((session) => setAccess(session.state))
+  }, [access])
 
-  // Retry on that banner reads them again.
-  function checkAgain() {
-    void checkHealth().then((result) => setBanner(bannerOf(result)))
+  // A read of the dependencies, and what it does to the page: UNAUTHORIZED
+  // locks it, and otherwise the banner is the reply's.
+  function readHealth() {
+    void checkHealth().then((health) => {
+      if (unauthorized(health)) setAccess('locked')
+      else setBanner(bannerOf(health))
+    })
   }
+
+  // The dependencies are read once the page is open, and again on Retry: what
+  // is down is named in a banner above the form, nothing is shown when all is
+  // ready.
+  useEffect(() => {
+    if (access === 'open') readHealth()
+  }, [access])
 
   async function ask(value: string) {
     const question = value.trim()
@@ -64,6 +96,10 @@ export default function App() {
 
     const reply = await postQuestion(question)
     if (number !== latest.current) return
+    if (unauthorized(reply)) {
+      setAccess('locked')
+      return
+    }
     setScreen(screenOf(reply))
   }
 
@@ -80,35 +116,40 @@ export default function App() {
     <main className="page">
       <h1>Memory of you</h1>
       <p className="lede">Ask a question about your past, answered from your Telegram history.</p>
-      <StatusBanner status={banner} onRetry={checkAgain} />
-      <QuestionForm
-        asking={asking}
-        onSubmit={(question) => {
-          void ask(question)
-        }}
-      />
-      <div
-        ref={result}
-        className="result"
-        role="status"
-        aria-live="polite"
-        aria-busy={asking}
-        tabIndex={-1}
-      >
-        {screen.state === 'asking' && <StatusBanner status={{ kind: 'pending' }} />}
-        {screen.state === 'answered' && <AnswerView answer={screen.answer} />}
-        {screen.state === 'refused' && (
-          <RefusalView
-            refusal={screen.refusal}
-            onRetry={() => {
-              void ask(lastQuestion.current)
+      {access === 'locked' && <LockedView />}
+      {access === 'open' && (
+        <>
+          <StatusBanner status={banner} onRetry={readHealth} />
+          <QuestionForm
+            asking={asking}
+            onSubmit={(question) => {
+              void ask(question)
             }}
           />
-        )}
-        {screen.state === 'failed' && (
-          <StatusBanner status={{ kind: 'failed', failure: screen.failure }} />
-        )}
-      </div>
+          <div
+            ref={result}
+            className="result"
+            role="status"
+            aria-live="polite"
+            aria-busy={asking}
+            tabIndex={-1}
+          >
+            {screen.state === 'asking' && <StatusBanner status={{ kind: 'pending' }} />}
+            {screen.state === 'answered' && <AnswerView answer={screen.answer} />}
+            {screen.state === 'refused' && (
+              <RefusalView
+                refusal={screen.refusal}
+                onRetry={() => {
+                  void ask(lastQuestion.current)
+                }}
+              />
+            )}
+            {screen.state === 'failed' && (
+              <StatusBanner status={{ kind: 'failed', failure: screen.failure }} />
+            )}
+          </div>
+        </>
+      )}
     </main>
   )
 }

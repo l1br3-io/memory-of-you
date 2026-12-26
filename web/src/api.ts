@@ -54,7 +54,8 @@ interface Init extends Omit<RequestInit, 'headers'> {
 
 // One request, carrying the token the page holds. It resolves to the JSON
 // body, or to the failure that stopped it. A reply that says UNAUTHORIZED has
-// shown the stored token worth nothing, and the page stops holding it.
+// shown the stored token worth nothing: the page stops holding it, and the
+// call resolves to that error, whichever call it was.
 async function request(path: string, { headers, ...init }: Init): Promise<{ body: unknown } | Failure> {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
@@ -70,7 +71,11 @@ async function request(path: string, { headers, ...init }: Init): Promise<{ body
     } catch {
       return controller.signal.aborted ? { kind: 'timeout' } : UNREADABLE
     }
-    if (unauthorized(body)) dropToken()
+    const refusal = unauthorized(body)
+    if (refusal !== null) {
+      dropToken()
+      return refusal
+    }
     return { body }
   } catch {
     return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network' }
@@ -79,8 +84,11 @@ async function request(path: string, { headers, ...init }: Init): Promise<{ body
   }
 }
 
-function unauthorized(body: unknown): boolean {
-  return isRecord(body) && isRecord(body.error) && body.error.code === 'UNAUTHORIZED'
+// A reply that says UNAUTHORIZED, as the failure the call resolves to. The code
+// is what is stood on: a message that is not text comes back as none.
+function unauthorized(body: unknown): Failure | null {
+  if (!isRecord(body) || !isRecord(body.error) || body.error.code !== 'UNAUTHORIZED') return null
+  return { kind: 'error', code: 'UNAUTHORIZED', message: isText(body.error.message) ? body.error.message : '' }
 }
 
 function citation(value: unknown): Citation | null {

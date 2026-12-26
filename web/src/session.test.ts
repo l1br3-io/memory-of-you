@@ -1,7 +1,7 @@
 // The page's session over each shape of the address and of the server's answer,
 // and the premises it stands on in this build's jsdom.
 import { checkHealth, postQuestion } from './api'
-import { TOKEN_KEY, authorization, openSession } from './session'
+import { TOKEN_KEY, authorization, openSession, sessionAtLoad } from './session'
 
 const TICKET = 'a-ticket-just-open-asked-for_7f3a'
 const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
@@ -219,6 +219,41 @@ describe('the session on load', () => {
     const [[path, init]] = requests()
     expect([path, init?.body]).toEqual(['/api/token', JSON.stringify({ ticket: '' })])
     expect(location.href).toBe(address())
+  })
+})
+
+describe('the session as the page loads, known at once', () => {
+  test('with neither a ticket nor a stored token the page is locked', () => {
+    expect(location.hash).toBe('')
+
+    expect(sessionAtLoad()).toBe('locked')
+    expect(requests()).toEqual([])
+  })
+
+  test('with a stored token and no ticket, the page is open', () => {
+    sessionStorage.setItem(TOKEN_KEY, TOKEN)
+    expect(location.hash).toBe('')
+
+    expect(sessionAtLoad()).toBe('open')
+    expect(requests()).toEqual([])
+  })
+
+  test('with a ticket in the address, the page is opening, with a token stored before or without one', () => {
+    openedWith(`#ticket=${TICKET}`)
+    expect(sessionAtLoad()).toBe('opening')
+
+    sessionStorage.setItem(TOKEN_KEY, TOKEN)
+    expect(sessionAtLoad()).toBe('opening')
+    expect(requests()).toEqual([])
+  })
+
+  test('a fragment that is no ticket leaves the page as the stored token has it', () => {
+    openedWith(`#token=${TOKEN}`)
+    expect(sessionAtLoad()).toBe('locked')
+
+    sessionStorage.setItem(TOKEN_KEY, TOKEN)
+    expect(sessionAtLoad()).toBe('open')
+    expect(requests()).toEqual([])
   })
 })
 

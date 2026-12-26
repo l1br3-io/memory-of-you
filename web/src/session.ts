@@ -15,6 +15,19 @@ export type Session = { state: 'open' } | { state: 'locked' }
 const OPEN: Session = { state: 'open' }
 const LOCKED: Session = { state: 'locked' }
 
+// The page with no ticket to trade: open with a token stored, and locked
+// without one.
+function held(): Session {
+  return sessionStorage.getItem(TOKEN_KEY) === null ? LOCKED : OPEN
+}
+
+// What the page is as it loads, known at once and without a request: opening,
+// while a ticket in the address is traded; and with no ticket, as the stored
+// token has it. So the page never shows a form it takes away a moment later.
+export function sessionAtLoad(): 'opening' | Session['state'] {
+  return location.hash.startsWith(TICKET) ? 'opening' : held().state
+}
+
 // The header of every request to the API: the token, when the page holds one.
 export function authorization(): Record<string, string> {
   const token = sessionStorage.getItem(TOKEN_KEY)
@@ -32,9 +45,7 @@ export function dropToken(): void {
 // a token stored before is the page's, or the page is locked. Nothing is sent
 // without a ticket to trade.
 export async function openSession(): Promise<Session> {
-  if (!location.hash.startsWith(TICKET)) {
-    return sessionStorage.getItem(TOKEN_KEY) === null ? LOCKED : OPEN
-  }
+  if (!location.hash.startsWith(TICKET)) return held()
   const token = await trade(location.hash.slice(TICKET.length))
   history.replaceState(null, '', location.pathname)
   if (token === null) {

@@ -114,6 +114,12 @@ h2 {
   color: var(--color-error);
 }
 
+/* The page without its caller token: one sentence where the form is. */
+.locked {
+  margin: 0;
+  color: var(--color-text-muted);
+}
+
 /* The answer and its sources. */
 .answer {
   display: grid;

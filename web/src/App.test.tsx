@@ -1,11 +1,19 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { StrictMode } from 'react'
 import App from './App'
+import { TOKEN_KEY } from './session'
 
 const HEADING = 'Memory of you'
 const LEDE = 'Ask a question about your past, answered from your Telegram history.'
 const LABEL = 'Your question'
 const PENDING = 'Searching your history...'
+const LOCKED = 'This page opens with just open.'
 const QUESTION = 'When did Anna move to Lisbon?'
+const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
+const TOKEN_GRANTED = { token: TOKEN }
+const UNAUTHORIZED = {
+  error: { code: 'UNAUTHORIZED', message: 'The request carries no valid caller token.' },
+}
 const HEALTH_OK = {
   status: 'OK',
   version: '0.1.0',
@@ -112,9 +120,204 @@ function askAgainWhileAsking(question: string) {
   fireEvent.submit(field.form)
 }
 
+// The page holds a token unless a test says otherwise: with one in the tab and
+// no ticket in the address, it is the page that was built.
+beforeEach(() => {
+  sessionStorage.setItem(TOKEN_KEY, TOKEN)
+})
+
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
+  sessionStorage.clear()
+  history.replaceState(null, '', '/')
+})
+
+// Each request the page made, by its path.
+function askedPaths(fetchMock: ReturnType<typeof stubFetch>): string[] {
+  return fetchMock.mock.calls.map(([path]) => String(path))
+}
+
+// Everything the document holds where a value could be left: its text, every
+// attribute, and what its forms hold.
+function everythingTheDocumentHolds(): string {
+  const held = [document.documentElement.outerHTML]
+  for (const form of document.forms) {
+    for (const control of form.elements) held.push((control as HTMLInputElement).value)
+  }
+  return held.join('\n')
+}
+
+describe('the session', () => {
+  const TICKET = 'a-ticket-just-open-asked-for_7f3a'
+  const INVALID_TICKET = { error: { code: 'INVALID_TICKET', message: 'The ticket is not valid.' } }
+
+  // The address as `just open` leaves it: the page's, with the ticket.
+  function openedWith(ticket: string) {
+    location.hash = `#ticket=${ticket}`
+    expect(location.hash).toBe(`#ticket=${ticket}`)
+  }
+
+  // The server of a good trade: the token once for the ticket, health after.
+  function aServerThatGrantsTheTicket() {
+    return stubFetch((path) => jsonResponse(path === '/api/token' ? TOKEN_GRANTED : HEALTH_OK))
+  }
+
+  test('with no ticket and nothing stored, the page is locked: the sentence, no form, and no request', async () => {
+    sessionStorage.clear()
+    expect(location.hash).toBe('')
+    const fetchMock = stubFetch(() => jsonResponse(HEALTH_OK))
+    render(<App />)
+    await act(async () => {})
+
+    expect(screen.getByText(LOCKED)).toBeVisible()
+    expect(screen.getByRole('heading', { level: 1, name: HEADING })).toBeVisible()
+    expect(screen.getByText(LEDE)).toBeVisible()
+    expect(document.querySelector('form')).toBeNull()
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  test('with a ticket in the address and a good trade, the page is the one that was built, and the request for health carries the token', async () => {
+    openedWith(TICKET)
+    const fetchMock = aServerThatGrantsTheTicket()
+    render(<App />)
+
+    expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
+    expect(screen.getByRole('heading', { level: 1, name: HEADING })).toBeVisible()
+    expect(screen.getByText(LEDE)).toBeVisible()
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
+    expect(fetchMock.mock.calls[1][1]?.headers).toEqual({ Authorization: `Bearer ${TOKEN}` })
+    expect(sessionStorage.length).toBe(1)
+  })
+
+  test('a failed trade locks the page, and fetch was called once', async () => {
+    openedWith(TICKET)
+    const fetchMock = stubFetch(() => jsonResponse(INVALID_TICKET, 401))
+    render(<App />)
+
+    expect(await screen.findByText(LOCKED)).toBeVisible()
+    await act(async () => {})
+
+    expect(askedPaths(fetchMock)).toEqual(['/api/token'])
+    expect(document.querySelector('form')).toBeNull()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  test('a health check that answers 401 UNAUTHORIZED removes the stored token, shows the sentence, and takes the form away', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? UNAUTHORIZED : HEALTH_OK, path === '/api/health' ? 401 : 200),
+    )
+    render(<App />)
+    expect(screen.getByRole('textbox', { name: LABEL })).toBeEnabled()
+
+    expect(await screen.findByText(LOCKED)).toBeVisible()
+
+    expect(sessionStorage.length).toBe(0)
+    expect(document.querySelector('form')).toBeNull()
+    expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(askedPaths(fetchMock)).toEqual(['/api/health'])
+  })
+
+  test('a question answered with 401 UNAUTHORIZED locks the page too', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? HEALTH_OK : UNAUTHORIZED, path === '/api/health' ? 200 : 401),
+    )
+    render(<App />)
+    ask()
+
+    expect(await screen.findByText(LOCKED)).toBeVisible()
+
+    expect(sessionStorage.length).toBe(0)
+    expect(document.querySelector('form')).toBeNull()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(askedPaths(fetchMock)).toEqual(['/api/health', '/api/answers'])
+  })
+
+  test('with a stored token and no ticket, the page is as it was and trades nothing', async () => {
+    expect(location.hash).toBe('')
+    const fetchMock = stubFetch(apiFor(() => jsonResponse(answered('Answered with the stored token.'))))
+    render(<App />)
+    expect(screen.getByRole('textbox', { name: LABEL })).toBeEnabled()
+
+    ask()
+
+    expect(await screen.findByText('Answered with the stored token.')).toBeVisible()
+    expect(askedPaths(fetchMock)).toEqual(['/api/health', '/api/answers'])
+    expect(fetchMock.mock.calls[1][1]?.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${TOKEN}`,
+    })
+  })
+
+  test('after a trade the token is nowhere in the document: not in its text, not in an attribute, not in a form', async () => {
+    openedWith(TICKET)
+    stubFetch((path) =>
+      jsonResponse(
+        path === '/api/token' ? TOKEN_GRANTED : path === '/api/answers' ? answered('Answered.') : HEALTH_OK,
+      ),
+    )
+    render(<App />)
+    expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
+
+    ask('A question asked with the traded token.')
+    expect(await screen.findByText('Answered.')).toBeVisible()
+
+    const held = everythingTheDocumentHolds()
+    expect(held).not.toContain(TOKEN)
+    expect(held).not.toContain(TICKET)
+    for (const part of [TOKEN.slice(0, 21), TOKEN.slice(21)]) {
+      expect(held).not.toContain(part)
+    }
+  })
+
+  test('while the ticket is traded, the page shows the heading and the lede only, and makes no request but the trade', async () => {
+    openedWith(TICKET)
+    const trade = deferred<Response>()
+    const fetchMock = stubFetch((path) => (path === '/api/token' ? trade.promise : jsonResponse(HEALTH_OK)))
+    const { container } = render(<App />)
+
+    expect(container.querySelectorAll('main > *')).toHaveLength(2)
+    expect(screen.getByRole('heading', { level: 1, name: HEADING })).toBeVisible()
+    expect(screen.getByText(LEDE)).toBeVisible()
+    expect(document.querySelector('form')).toBeNull()
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(askedPaths(fetchMock)).toEqual(['/api/token'])
+
+    await act(async () => {
+      trade.resolve(jsonResponse(TOKEN_GRANTED))
+    })
+
+    expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
+    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
+  })
+
+  test('under StrictMode, as development mounts the page twice, the ticket is traded once', async () => {
+    openedWith(TICKET)
+    // The server redeems a ticket once: a second trade of it is refused.
+    let trades = 0
+    const fetchMock = stubFetch((path) => {
+      if (path !== '/api/token') return jsonResponse(HEALTH_OK)
+      trades += 1
+      return jsonResponse(trades === 1 ? TOKEN_GRANTED : INVALID_TICKET, trades === 1 ? 200 : 401)
+    })
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    )
+
+    expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
+    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
+    expect(sessionStorage.length).toBe(1)
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument()
+  })
 })
 
 describe('the page on load', () => {

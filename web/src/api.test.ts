@@ -290,14 +290,36 @@ describe('the token the page holds', () => {
   test.each([
     ['the health check', () => checkHealth()],
     ['a question', () => postQuestion(QUESTION)],
-  ] as const)('a reply to %s with the code UNAUTHORIZED removes the stored token', async (_case, request) => {
-    holdAToken()
-    fetchMock.mockResolvedValue(jsonResponse(UNAUTHORIZED, 401))
+  ] as const)(
+    'a reply to %s with the code UNAUTHORIZED comes back as that error and removes the stored token',
+    async (_case, request) => {
+      holdAToken()
+      fetchMock.mockResolvedValue(jsonResponse(UNAUTHORIZED, 401))
 
-    await request()
+      await expect(request()).resolves.toEqual({
+        kind: 'error',
+        code: 'UNAUTHORIZED',
+        message: UNAUTHORIZED.error.message,
+      })
 
-    expect(sessionStorage.length).toBe(0)
-  })
+      expect(sessionStorage.length).toBe(0)
+    },
+  )
+
+  test.each([
+    ['the health check', () => checkHealth()],
+    ['a question', () => postQuestion(QUESTION)],
+  ] as const)(
+    'a reply to %s with the code UNAUTHORIZED and no text for a message comes back as the error, with no message',
+    async (_case, request) => {
+      holdAToken()
+      fetchMock.mockResolvedValue(jsonResponse({ error: { code: 'UNAUTHORIZED', message: {} } }, 401))
+
+      await expect(request()).resolves.toEqual({ kind: 'error', code: 'UNAUTHORIZED', message: '' })
+
+      expect(sessionStorage.length).toBe(0)
+    },
+  )
 
   test('a reply with another code leaves the stored token where it is, a 401 too', async () => {
     holdAToken()
