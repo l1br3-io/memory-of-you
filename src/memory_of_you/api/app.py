@@ -19,6 +19,7 @@ from memory_of_you import __version__
 from memory_of_you.api.errors import (
     ANSWER_TIMEOUT_MESSAGE,
     GRAPH_UNAVAILABLE_MESSAGE,
+    INVALID_TICKET_MESSAGE,
     UNSUPPORTED_MEDIA_TYPE_MESSAGE,
     ApiError,
     ErrorBoundary,
@@ -28,18 +29,22 @@ from memory_of_you.api.errors import (
     sorted_by_ollama,
 )
 from memory_of_you.api.frontend import BUILD_COMMAND, mount_built_page
-from memory_of_you.api.middleware import Hardening
+from memory_of_you.api.middleware import CHALLENGE, Hardening
 from memory_of_you.api.schemas import (
     Answered,
     AnswerRequest,
     HealthResponse,
     Refused,
+    TicketIssued,
+    TokenGranted,
+    TokenRequest,
     answered,
     graph_state,
     ollama_health,
     refused,
 )
 from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.tickets import TicketStore
 from memory_of_you.api.token import ensure_token
 from memory_of_you.ask import Answer, AskSettings, AskTimeout, answer
 from memory_of_you.graph import (
@@ -194,6 +199,10 @@ def create_app(
         holder=running,
     )
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
+    # Built here, so that `create_app` keeps its signature. It is on the app's
+    # state for what reaches for it from outside, a test turning its clock.
+    tickets = TicketStore()
+    app.state.tickets = tickets
 
     @api.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -219,6 +228,37 @@ def create_app(
         """Carry a validated question to the engine, and map what it answers to the wire."""
         result = await ask(request.question, running, settings, engine, check_ollama)
         return refused(result) if result.is_refused else answered(result)
+
+    # The door has already found the caller holding the token, and nothing
+    # of a body is read: a ticket is asked for, not described.
+    @api.post("/tickets", response_model=TicketIssued)
+    async def issue_a_ticket() -> TicketIssued:
+        """Make a ticket for the caller the door let in; it is worth one trade, for a minute."""
+        return TicketIssued(ticket=tickets.issue())
+
+    # The one address the door leaves open, so that a page holding a ticket
+    # and no token can trade it. It counts the bytes it reads, as /answers does.
+    @api.post(
+        "/token", response_model=TokenGranted, max_body_size=settings.max_body_bytes
+    )
+    async def trade_a_ticket(
+        request: TokenRequest, _media_type: None = Depends(json_only)
+    ) -> TokenGranted:
+        """Trade a ticket for the caller token, once; a ticket that is unknown, used or expired is 401."""
+        if not tickets.redeem(request.ticket):
+            raise ApiError(
+                401,
+                "INVALID_TICKET",
+                INVALID_TICKET_MESSAGE,
+                {"WWW-Authenticate": CHALLENGE},
+            )
+        token = running.token
+        if token is None:
+            # Not to be had: a ticket exists only behind a door that read the
+            # token, and start-up fills it once. It would be a server serving
+            # without a start-up, and it should be heard of.
+            raise RuntimeError("the caller token was not read at start-up")
+        return TokenGranted(token=token)
 
     app.include_router(api)
     page_served = mount_built_page(app, settings.web_dist)

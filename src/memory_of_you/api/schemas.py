@@ -31,6 +31,12 @@ class AnswerRequest(BaseModel):
         return question.strip() if isinstance(question, str) else question
 
 
+class TokenRequest(BaseModel):
+    """A ticket as it arrives to be traded: as it was issued, checked here for its length alone."""
+
+    ticket: str = Field(min_length=1, max_length=256)
+
+
 class ErrorBody(Wire):
     """The `error` object of the envelope: a stable code and a message that names nothing."""
 
@@ -42,6 +48,18 @@ class ErrorEnvelope(Wire):
     """The one shape of every failure."""
 
     error: ErrorBody
+
+
+class TicketIssued(Wire):
+    """A ticket to trade once for the caller token."""
+
+    ticket: str
+
+
+class TokenGranted(Wire):
+    """The caller token, for a ticket traded once; the one answer allowed to hold it."""
+
+    token: str
 
 
 class Citation(Wire):

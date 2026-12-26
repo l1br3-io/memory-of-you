@@ -210,7 +210,7 @@ def test_just_serve_imports_an_app_built_by_the_factory():
     # An included router is one entry in `app.routes` in FastAPI 0.168, so the
     # paths are read through its own iterator.
     paths = [context.path for context in iter_route_contexts(app.routes)]
-    assert paths == ["/api/health", "/api/answers"]
+    assert paths == ["/api/health", "/api/answers", "/api/tickets", "/api/token"]
 
 
 # ---- The assumption under the host check's tests ----

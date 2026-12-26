@@ -172,6 +172,16 @@ class ScriptedEngine:
         return self.outcome
 
 
+class Clock:
+    """A monotonic clock the test turns by hand: it reads `now`, which moves only when the test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 class Api:
     """One app under test: the doubles it is wired to, a builder, and a client served by it."""
 
@@ -184,6 +194,7 @@ class Api:
         self.opener = GraphOpener(self.events)
         self.ollama = FakeOllama()
         self.engine = no_engine  # a test sets its own before `serving`
+        self.clock = Clock()  # what every app built here tells its tickets the time by
 
     def prepare(self, settings: ApiSettings) -> None:
         """Stands in for `prepare_process`: records the call on the timeline."""
@@ -228,13 +239,15 @@ class Api:
         return ApiSettings(**(values | overrides))
 
     def build(self, settings: ApiSettings | None = None) -> FastAPI:
-        """An app on `settings`, wired to this test's doubles."""
-        return create_app(
+        """An app on `settings`, wired to this test's doubles, its ticket store reading this test's clock."""
+        app = create_app(
             settings if settings is not None else self.settings(),
             open_graph=self.opener,
             engine=self.engine,
             check_ollama=self.ollama.check,
         )
+        app.state.tickets.clock = self.clock
+        return app
 
     @contextmanager
     def serving(

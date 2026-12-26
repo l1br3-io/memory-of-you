@@ -22,17 +22,25 @@ GRAPH_UNAVAILABLE_MESSAGE = "The graph could not answer. The server log says why
 PAYLOAD_TOO_LARGE_MESSAGE = "The request is too large."
 INVALID_HOST_MESSAGE = "This server answers only on its own address."
 UNAUTHORIZED_MESSAGE = "The request carries no valid caller token."
+INVALID_TICKET_MESSAGE = "The ticket is not valid."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
 
 
 class ApiError(Exception):
-    """A failure this module raises on purpose: a status, a code of the contract, and a message that is safe to show."""
+    """A failure this module raises on purpose: a status, a code of the contract, a message that is safe to show, and the headers that status calls for."""
 
-    def __init__(self, status: int, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         super().__init__(code)
         self.status = status
         self.code = code
         self.message = message
+        self.headers = headers
 
 
 def error_response(
@@ -45,8 +53,8 @@ def error_response(
 
 
 async def raised_by_us(request: Request, error: ApiError) -> JSONResponse:
-    """A failure this module raised on purpose, in the envelope with its own code and message."""
-    return error_response(error.status, error.code, error.message)
+    """A failure this module raised on purpose, in the envelope with its own code, message and headers."""
+    return error_response(error.status, error.code, error.message, error.headers)
 
 
 def sorted_by_ollama(status: OllamaStatus) -> ApiError:
