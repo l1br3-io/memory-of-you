@@ -118,7 +118,6 @@ def test_a_question_a_query_and_the_headers_appear_in_no_record(api, caplog):
             f"/api/answers?question={MARKER}",
             json={"question": f"When did {MARKER} move?"},
             headers={
-                "authorization": MARKER,
                 "x-marker": MARKER,
                 "cookie": f"session={MARKER}",
             },

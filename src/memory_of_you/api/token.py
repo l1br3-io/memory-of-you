@@ -1,5 +1,6 @@
-"""The token file: the one caller token of an installation, made once and read at every start after. Only this module opens it."""
+"""The caller token: the file that holds it, made once and read at every start after (only this module opens it), and how a request carries it."""
 
+import hmac
 import logging
 import os
 import secrets
@@ -124,3 +125,29 @@ def ensure_token(data_dir: Path) -> str:
 def read_token(data_dir: Path) -> str:
     """The caller token as the token file holds it, and nothing made; no file, or one that holds no token, raises `TokenError`."""
     return _read(Path(data_dir) / TOKEN_FILE_NAME)
+
+
+# ---- What the door reads off a request ----
+
+SCHEME = b"bearer"
+
+
+def credentials_in(values: list[bytes]) -> bytes | None:
+    """What follows the scheme in the one `Authorization` header there is, trimmed of spaces; None when there is nothing that could be the token.
+
+    Nothing means: more than one such header, a scheme other than Bearer in
+    any of its cases, no space after the scheme, or nothing but spaces.
+    """
+    if len(values) != 1:
+        return None
+    scheme, space, credentials = values[0].partition(b" ")
+    if not space or scheme.lower() != SCHEME:
+        return None
+    return credentials.strip(b" ") or None
+
+
+def is_the_token(credentials: bytes | None, token: str | None) -> bool:
+    """Whether `credentials` is the caller token, in a comparison whose time does not follow where the two first differ; nothing is, until the token is read."""
+    if credentials is None or token is None:
+        return False
+    return hmac.compare_digest(credentials, token.encode("utf-8"))

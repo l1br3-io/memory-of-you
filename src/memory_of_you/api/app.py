@@ -185,11 +185,13 @@ def create_app(
     )
     app.add_middleware(ErrorBoundary)
     # Added after the boundary, so that it wraps it: a 500 made by the
-    # boundary leaves with the security headers and gets its log line.
+    # boundary leaves with the security headers and gets its log line. It
+    # reads the token off `running`, which the lifespan fills at start-up.
     app.add_middleware(
         Hardening,
         allowed_hosts=settings.allowed_hosts,
         max_body_bytes=settings.max_body_bytes,
+        holder=running,
     )
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
 

@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from memory_of_you.api import app as app_module
 from memory_of_you.api.app import create_app
 from memory_of_you.api.settings import ApiSettings
-from memory_of_you.api.token import ensure_token
+from memory_of_you.api.token import ensure_token, read_token
 from memory_of_you.ask import Answer
 from memory_of_you.graph import GraphError, GraphHealth, GraphSettings
 from memory_of_you.ollama import check_ollama
@@ -237,9 +237,24 @@ class Api:
         )
 
     @contextmanager
-    def serving(self, settings: ApiSettings | None = None) -> Iterator[TestClient]:
-        """An app on `settings`, started, and a client served by it until the block ends."""
-        with TestClient(self.build(settings), base_url=BASE_URL) as client:
+    def serving(
+        self,
+        settings: ApiSettings | None = None,
+        *,
+        app: FastAPI | None = None,
+        without_token: bool = False,
+    ) -> Iterator[TestClient]:
+        """An app on `settings`, or the `app` given, started, and a client served by it until the block ends.
+
+        The client carries the caller token by default, read from the token
+        file once the app has started; `without_token` serves a caller that
+        carries none.
+        """
+        with TestClient(
+            app if app is not None else self.build(settings), base_url=BASE_URL
+        ) as client:
+            if not without_token:
+                client.headers["Authorization"] = f"Bearer {read_token(self.data_dir)}"
             yield client
 
 

@@ -21,6 +21,7 @@ ANSWER_TIMEOUT_MESSAGE = "The question took too long to answer."
 GRAPH_UNAVAILABLE_MESSAGE = "The graph could not answer. The server log says why."
 PAYLOAD_TOO_LARGE_MESSAGE = "The request is too large."
 INVALID_HOST_MESSAGE = "This server answers only on its own address."
+UNAUTHORIZED_MESSAGE = "The request carries no valid caller token."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
 
 

@@ -276,7 +276,7 @@ def test_an_http_status_the_contract_does_not_list_is_an_internal_error(api):
     async def teapot() -> None:
         raise HTTPException(418)
 
-    with TestClient(app, base_url=BASE_URL) as client:
+    with api.serving(app=app) as client:
         response = client.get("/api/teapot")
 
     assert response.status_code == 500

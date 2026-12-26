@@ -1,7 +1,8 @@
-"""The middleware that makes a localhost API safe to run next to every other page in the browser: the host check, the body limit, the security headers and the request log."""
+"""The middleware that makes a localhost API safe to run next to every other page in the browser: the host check, the caller token at the door, the body limit, the security headers and the request log."""
 
 import logging
 import time
+from typing import Protocol
 from urllib.parse import quote
 
 from starlette.responses import JSONResponse
@@ -10,10 +11,20 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from memory_of_you.api.errors import (
     INVALID_HOST_MESSAGE,
     PAYLOAD_TOO_LARGE_MESSAGE,
+    UNAUTHORIZED_MESSAGE,
     error_response,
 )
+from memory_of_you.api.token import credentials_in, is_the_token
 
 LOGGER = logging.getLogger(__name__)
+
+API = "/api"
+# The one address under `/api` that needs no token, and for POST alone.
+TOKEN_PATH = "/api/token"
+# The two challenges of the door's 401: of a request that carried nothing the
+# door could use, and of one whose credentials are not the token.
+CHALLENGE = "Bearer"
+CHALLENGE_INVALID = 'Bearer error="invalid_token"'
 
 SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (
@@ -58,29 +69,74 @@ def body_size_declared(scope: Scope) -> int | None:
     return None
 
 
+def asks_for_the_token(scope: Scope) -> bool:
+    """Whether the request's path is `/api` or under `/api/`, a known route or not; only exactly `POST /api/token` is left open.
+
+    The path is the decoded one, the same the router routes on, so
+    `/api/%68ealth` is asked for the token like `/api/health`.
+    """
+    path = scope["path"]
+    if not (path == API or path.startswith(f"{API}/")):
+        return False
+    return not (path == TOKEN_PATH and scope["method"] == "POST")
+
+
+def refused_without_the_token(scope: Scope, token: str | None) -> JSONResponse | None:
+    """The 401 of a request under `/api` that carries no valid caller token, with the challenge that says whether it carried nothing the door could use, or credentials that are not the token; None for a request not under `/api`, or for one that carries it.
+
+    The answer comes off the headers alone, the same for every path, so the
+    body of a refused request is never opened.
+    """
+    if not asks_for_the_token(scope):
+        return None
+    carried = [value for name, value in scope["headers"] if name == b"authorization"]
+    credentials = credentials_in(carried)
+    if is_the_token(credentials, token):
+        return None
+    challenge = CHALLENGE if credentials is None else CHALLENGE_INVALID
+    return error_response(
+        401, "UNAUTHORIZED", UNAUTHORIZED_MESSAGE, {"WWW-Authenticate": challenge}
+    )
+
+
 def refused_at_the_door(
-    scope: Scope, allowed_hosts: frozenset[str], max_body_bytes: int
+    scope: Scope, allowed_hosts: frozenset[str], max_body_bytes: int, token: str | None
 ) -> JSONResponse | None:
     """The refusal a request gets before any part of the app runs; None for one that goes in.
 
-    A foreign `Host` is refused first, whatever the body. Then a body that
-    declares more bytes than allowed, which is never read.
+    A foreign `Host` is refused first, whatever the body. Then a request under
+    `/api` that carries no valid caller token, whose body is never read.
+    Then a body that declares more bytes than allowed, which is never read
+    either.
     """
     if hostname(scope) not in allowed_hosts:
         return error_response(400, "INVALID_HOST", INVALID_HOST_MESSAGE)
+    unopened = refused_without_the_token(scope, token)
+    if unopened is not None:
+        return unopened
     declared = body_size_declared(scope)
     if declared is not None and declared > max_body_bytes:
         return error_response(413, "PAYLOAD_TOO_LARGE", PAYLOAD_TOO_LARGE_MESSAGE)
     return None
 
 
+class TokenHolder(Protocol):
+    """What holds the caller token while the app runs; the lifespan fills it at start-up, and it is None until then."""
+
+    token: str | None
+
+
 class Hardening:
     """The outermost layer of the app.
 
     No request reaches the router under a foreign `Host`, because any page
-    the browser has open could otherwise send one to 127.0.0.1, nor with a
-    body that declares more bytes than allowed. No response leaves without
-    the security headers, and every request is one log line.
+    the browser has open could otherwise send one to 127.0.0.1, nor under
+    `/api` without the caller token, nor with a body that declares more bytes
+    than allowed. No response leaves without the security headers, and every
+    request is one log line.
+
+    The token is read off `holder` at each request, so it is the one the last
+    start-up read; until there is one, every request under `/api` is refused.
 
     The declared size is refused here and not by FastAPI's `max_body_size` on
     the app: that limit answers from outside this layer, with a plain-text
@@ -88,11 +144,16 @@ class Hardening:
     """
 
     def __init__(
-        self, app: ASGIApp, allowed_hosts: tuple[str, ...], max_body_bytes: int
+        self,
+        app: ASGIApp,
+        allowed_hosts: tuple[str, ...],
+        max_body_bytes: int,
+        holder: TokenHolder,
     ) -> None:
         self.app = app
         self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
         self.max_body_bytes = max_body_bytes
+        self.holder = holder
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -113,7 +174,7 @@ class Hardening:
 
         try:
             refused = refused_at_the_door(
-                scope, self.allowed_hosts, self.max_body_bytes
+                scope, self.allowed_hosts, self.max_body_bytes, self.holder.token
             )
             if refused is None:
                 await self.app(scope, receive, send_hardened)
