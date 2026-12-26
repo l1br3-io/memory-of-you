@@ -12,7 +12,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from memory_of_you.api.middleware import Hardening
-from memory_of_you.api.token import read_token
+from memory_of_you.api.token import TOKEN_FILE_NAME, read_token
 from tests.memory_of_you.api.conftest import (
     BASE_URL,
     BODY_LIMIT,
@@ -24,7 +24,7 @@ from tests.memory_of_you.api.conftest import (
     envelope,
 )
 from tests.memory_of_you.api.test_answers import AN_ANSWER
-from tests.memory_of_you.api.test_logging import logged
+from tests.memory_of_you.api.test_logging import logged, written_by_the_app
 from tests.memory_of_you.api.test_middleware import carrying
 
 LOGGER = "memory_of_you.api.middleware"
@@ -34,6 +34,7 @@ NO_CREDENTIALS = (
 )
 INVALID_TOKEN = 'Bearer error="invalid_token"'
 REFUSED_BODY = {"error": {"code": "UNAUTHORIZED", "message": UNAUTHORIZED}}
+MARKER = "marker-7f3a"
 
 
 def bearer(api) -> dict[str, str]:
@@ -464,3 +465,191 @@ def test_a_client_the_fixture_serves_carries_the_token_unless_the_test_says_othe
     with api.serving(without_token=True) as client:
         assert "authorization" not in client.headers
         assert client.get("/api/health").status_code == 401
+
+
+# ---- Nothing secret leaves, end to end ----
+
+THE_RUN = [
+    ("POST", "/api/tickets", "200"),
+    ("POST", "/api/token", "200"),
+    ("GET", "/api/health", "200"),
+    ("GET", "/api/health", "401"),
+    ("GET", "/api/health", "401"),
+    ("POST", "/api/tickets", "401"),
+    ("POST", "/api/answers", "401"),
+    ("POST", "/api/token", "401"),
+    ("POST", "/api/token", "401"),
+]  # what the whole run leaves in the request log, a line a request
+REFUSED_RUN = {
+    "no token": "UNAUTHORIZED",
+    "a wrong token": "UNAUTHORIZED",
+    "asked without the token": "UNAUTHORIZED",
+    "an answer refused at the door": "UNAUTHORIZED",
+    "an unknown ticket": "INVALID_TICKET",
+    "traded again": "INVALID_TICKET",
+}  # the code of each refusal of the run
+
+
+def carrying_the(token: str) -> dict[str, str]:
+    """The header of a caller that holds `token`, whichever token that is."""
+    return {"authorization": f"Bearer {token}"}
+
+
+def parts_of(secret: str) -> tuple[str, ...]:
+    """A secret and its two halves: what a record, a body or a line that held a part of it would hold."""
+    middle = len(secret) // 2
+    return (secret, secret[:middle], secret[middle:])
+
+
+def everything_a_record_can_say(record: logging.LogRecord) -> str:
+    """A record as any handler could write it: its message, its exception with its traceback, and every attribute it carries, by value."""
+    said = [record.getMessage(), repr(vars(record))]
+    if record.exc_info is not None:
+        said.append(logging.Formatter().formatException(record.exc_info))
+    return "\n".join(said)
+
+
+def a_whole_run(client, token: str) -> tuple[dict, str]:
+    """The module in use on `client`, which carries no token of its own: a ticket asked for with the token and traded by a caller without it, a health check answered, and each refusal.
+
+    The answers come back by the name of the step, in the order they were
+    asked for in, with the ticket that was asked for.
+    """
+    with_token = carrying_the(token)
+    asked = client.post("/api/tickets", headers=with_token)
+    ticket = asked.json()["ticket"]
+    answers = {
+        "asked": asked,
+        "traded": client.post("/api/token", json={"ticket": ticket}),
+        "health": client.get("/api/health", headers=with_token),
+        "no token": client.get("/api/health"),
+        "a wrong token": client.get(
+            "/api/health", headers={"authorization": "Bearer " + "x" * 43}
+        ),
+        "asked without the token": client.post("/api/tickets"),
+        "an answer refused at the door": client.post(
+            "/api/answers", content=json.dumps(QUESTION).encode(), headers=JSON
+        ),
+        "an unknown ticket": client.post(
+            "/api/token", json={"ticket": "a-ticket-nobody-issued"}
+        ),
+        "traded again": client.post("/api/token", json={"ticket": ticket}),
+    }
+    return answers, ticket
+
+
+def test_a_record_at_debug_of_an_app_logger_is_captured(api, caplog):
+    """What the proof below stands on: with every logger at DEBUG, a record of an app logger is captured."""
+    with caplog.at_level(logging.DEBUG):
+        logging.getLogger("memory_of_you.api.app").debug("api.marker %s", MARKER)
+
+    (record,) = written_by_the_app(caplog)
+    assert (record.levelno, record.getMessage()) == (
+        logging.DEBUG,
+        f"api.marker {MARKER}",
+    )
+
+
+def test_over_a_whole_run_no_record_at_debug_and_no_line_of_output_holds_the_token_or_the_ticket(
+    api, caplog, capfd
+):
+    """Over the run, from the token being made to each refusal, no record of the app's loggers and nothing printed holds the token or the ticket, by half either."""
+    assert not (api.data_dir / TOKEN_FILE_NAME).exists()  # the start makes the token
+
+    with caplog.at_level(logging.DEBUG), api.serving(without_token=True) as client:
+        answers, ticket = a_whole_run(client, read_token(api.data_dir))
+
+    token = answers["traded"].json()["token"]  # the token as the trade handed it over
+    assert (len(token), len(ticket)) == (43, 43)
+    assert [
+        (line["method"], line["path"], line["status"]) for line in logged(caplog)
+    ] == THE_RUN
+    for record in written_by_the_app(caplog):
+        said = everything_a_record_can_say(record)
+        for secret in (token, ticket):
+            for part in parts_of(secret):
+                assert part not in said
+    printed = capfd.readouterr()
+    for secret in (token, ticket):
+        for part in parts_of(secret):
+            assert part not in printed.out
+            assert part not in printed.err
+
+
+def test_no_response_but_the_trade_holds_the_token_and_none_but_the_asked_ticket_holds_the_ticket(
+    api,
+):
+    """Each response of the run is read whole, its body and its headers: the token is in the trade's alone, and a ticket in the ticket's alone."""
+    with api.serving(without_token=True) as client:
+        answers, ticket = a_whole_run(client, read_token(api.data_dir))
+
+    token = read_token(api.data_dir)
+    assert answers["traded"].json() == {"token": token}
+    assert answers["asked"].json() == {"ticket": ticket}
+    for name, answer in answers.items():
+        assert answer.status_code == (401 if name in REFUSED_RUN else 200), name
+        if name in REFUSED_RUN:
+            assert envelope(answer)["code"] == REFUSED_RUN[name], name
+        said = answer.content + str(answer.headers).encode()  # read, all of it
+        if name != "traded":  # the token leaves the server in the trade alone
+            for part in parts_of(token):
+                assert part.encode() not in said, name
+        if name != "asked":  # and a ticket in the ticket asked for alone
+            for part in parts_of(ticket):
+                assert part.encode() not in said, name
+
+
+# ---- Revocation ----
+
+
+def test_a_deleted_token_file_and_a_start_again_make_a_new_token_and_refuse_every_copy_held_before(
+    api,
+):
+    """Revocation as the spec has it: the file deleted and a start again make a new token; the one held before opens nothing, nor does a ticket asked for under it."""
+    with api.serving() as first:
+        before = read_token(api.data_dir)
+        ticket = first.post("/api/tickets").json()["ticket"]
+
+    (api.data_dir / TOKEN_FILE_NAME).unlink()
+
+    with api.serving(without_token=True) as second:
+        after = read_token(api.data_dir)
+        held_before = [
+            second.get("/api/health", headers=carrying_the(before)),
+            second.post("/api/tickets", headers=carrying_the(before)),
+            second.post("/api/token", json={"ticket": ticket}),
+        ]
+        asked_again = second.post("/api/tickets", headers=carrying_the(after))
+        traded_again = second.post(
+            "/api/token", json={"ticket": asked_again.json()["ticket"]}
+        )
+
+    assert after != before
+    assert [answer.status_code for answer in held_before] == [401, 401, 401]
+    assert envelope(held_before[2])["code"] == "INVALID_TICKET"
+    assert traded_again.json() == {"token": after}
+
+
+def test_while_the_server_runs_a_token_file_changed_under_it_changes_nothing_until_a_restart(
+    api,
+):
+    """While the server runs it holds the token it read at start-up; the token written into the file under it opens the door only after a restart."""
+    with api.serving(without_token=True) as first:
+        at_start = read_token(api.data_dir)
+        (api.data_dir / TOKEN_FILE_NAME).write_text(
+            "a-token-written-under-the-running-server"
+        )
+        written = read_token(api.data_dir)
+
+        # The door holds the token it read at start-up, and reads the file no more.
+        asked = first.get("/api/health", headers=carrying_the(at_start))
+        under = first.get("/api/health", headers=carrying_the(written))
+
+    assert written != at_start
+    assert (asked.status_code, under.status_code) == (200, 401)
+
+    with api.serving(without_token=True) as second:  # the restart reads the file
+        asked = second.get("/api/health", headers=carrying_the(at_start))
+        under = second.get("/api/health", headers=carrying_the(written))
+
+    assert (asked.status_code, under.status_code) == (401, 200)
