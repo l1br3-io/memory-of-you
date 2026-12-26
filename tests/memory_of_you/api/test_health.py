@@ -145,16 +145,16 @@ def test_health_answers_within_its_timeout_while_the_ollama_check_hangs(api):
 # ---- Lifespan ----
 
 
-def test_the_lifespan_prepares_the_process_opens_the_graph_and_closes_it_on_shutdown(
+def test_the_lifespan_prepares_the_process_readies_the_data_dir_and_the_token_then_opens_the_graph(
     api,
 ):
     settings = api.settings()
 
     with api.serving(settings) as client:
         client.get("/api/health")
-        assert api.events == ["prepare", "open"]
+        assert api.events == ["prepare", "data_dir", "token", "open"]
 
-    assert api.events == ["prepare", "open", "close"]
+    assert api.events == ["prepare", "data_dir", "token", "open", "close"]
     assert api.prepared == [settings]
 
 
@@ -164,7 +164,7 @@ def test_the_lifespan_shuts_down_cleanly_when_the_graph_failed_to_open(api):
     with api.serving() as client:
         client.get("/api/health")
 
-    assert api.events == ["prepare"]
+    assert api.events == ["prepare", "data_dir", "token"]
 
 
 # ---- Settings ----

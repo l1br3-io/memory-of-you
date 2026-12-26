@@ -15,9 +15,11 @@ from fastapi.testclient import TestClient
 from memory_of_you.api import app as app_module
 from memory_of_you.api.app import create_app
 from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.token import ensure_token
 from memory_of_you.ask import Answer
 from memory_of_you.graph import GraphError, GraphHealth, GraphSettings
 from memory_of_you.ollama import check_ollama
+from memory_of_you.settings import AppSettings, ensure_data_dir
 from tests.memory_of_you.fakes.graph import FakeGraph
 
 BASE_URL = "http://127.0.0.1"
@@ -188,6 +190,16 @@ class Api:
         self.events.append("prepare")
         self.prepared.append(settings)
 
+    def make_data_dir(self, settings: AppSettings) -> Path:
+        """Stands in for `ensure_data_dir`: records the call on the timeline, then makes the directory as the real one does."""
+        self.events.append("data_dir")
+        return ensure_data_dir(settings)
+
+    def ready_token(self, data_dir: Path) -> str:
+        """Stands in for `ensure_token`: records the call on the timeline, then reads the token file or makes it as the real one does."""
+        self.events.append("token")
+        return ensure_token(data_dir)
+
     def build_the_page(self) -> Path:
         """Put a build where the settings look for one: a page, its script, its own 404 page, and a file where each API route is.
 
@@ -236,8 +248,11 @@ def api(tmp_path, monkeypatch) -> Api:
     """One app under test.
 
     `prepare_process` is recorded and never run: its logging and its guard
-    stay with a process for good, and the test run is not that process.
+    stay with a process for good, and the test run is not that process. The
+    two steps the lifespan takes after it are recorded and run.
     """
     api = Api(tmp_path)
     monkeypatch.setattr(app_module, "prepare_process", api.prepare)
+    monkeypatch.setattr(app_module, "ensure_data_dir", api.make_data_dir)
+    monkeypatch.setattr(app_module, "ensure_token", api.ready_token)
     return api

@@ -40,6 +40,7 @@ from memory_of_you.api.schemas import (
     refused,
 )
 from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.token import ensure_token
 from memory_of_you.ask import Answer, AskSettings, AskTimeout, answer
 from memory_of_you.graph import (
     Graph,
@@ -50,7 +51,7 @@ from memory_of_you.graph import (
 )
 from memory_of_you.guard import prepare_process
 from memory_of_you.ollama import OllamaStatus, check_ollama
-from memory_of_you.settings import AppSettings
+from memory_of_you.settings import AppSettings, ensure_data_dir
 
 LOGGER = logging.getLogger(__name__)
 
@@ -62,11 +63,12 @@ type Check = Callable[[AppSettings, Sequence[str]], OllamaStatus]
 
 @dataclass(slots=True)
 class _Running:
-    """What the lifespan holds while the app runs: the graph, once it is open, and the lock that keeps answers one at a time.
+    """What the lifespan holds while the app runs: the caller token, the graph once it is open, and the lock that keeps answers one at a time.
 
     The lock belongs to the loop that serves the app, so one app is served on one loop.
     """
 
+    token: str | None = None  # None until start-up has read the token file
     graph: Graph | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -150,8 +152,14 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        """Ready the process, then open the graph; one that cannot open leaves a server that starts and says so."""
+        """Ready the process, then its data directory and the caller token, then open the graph; one that cannot open leaves a server that starts and says so.
+
+        A token file that cannot be made, or that holds no token, stops the
+        start here, before the graph opens: the server does not serve.
+        """
         prepare_process(settings)
+        ensure_data_dir(settings)
+        running.token = ensure_token(settings.data_dir)
         if settings.web_dist is not None and not page_served:
             LOGGER.warning('api.startup page=missing build="%s"', BUILD_COMMAND)
         stack = AsyncExitStack()
