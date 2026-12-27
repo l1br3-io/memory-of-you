@@ -14,6 +14,8 @@ from memory_of_you.backup.manifest import (
     writing,
 )
 
+COUNT_QUERY = "MATCH (n:Episodic) RETURN count(n) AS episodes"
+
 
 def engine_pass(
     partial: Path,
@@ -23,26 +25,34 @@ def engine_pass(
 ) -> int:
     """The engine opens the graph copy read-only in the default namespace, counts the episodes, and the copy is left as it was found.
 
-    Only the error's class name is said when the copy cannot be opened. A file
-    that vanished from the copy refuses it; a file the engine added during this
-    pass is removed, since it is bookkeeping the engine made from the copy.
+    The count is asked for by a name the query chooses, `episodes`, and read
+    by it. An error of the engine at the open, the count or the close refuses
+    the copy, and only the error's class name is said. A file that vanished
+    from the copy refuses it; a file the engine added during this pass is
+    removed, since it is bookkeeping the engine made from the copy.
     """
     try:
         connection = relate.connect(str(partial / graph_relative), read_only=True)
-    except relate.OperationalError as error:
+        try:
+            counted = list(connection.execute(COUNT_QUERY))
+        finally:
+            connection.close()
+    except Exception as error:  # noqa: BLE001
         raise BackupError(
             code,
-            f"The graph copy could not be opened ({type(error).__name__})",
+            f"The graph copy could not be opened, counted or closed ({type(error).__name__})",
             "Run the command again",
         ) from None
-    try:
-        counted = list(connection.execute("MATCH (n:Episodic) RETURN count(n)"))
-    finally:
-        connection.close()
     if len(counted) != 1:
         raise BackupError(
             code,
             "The graph copy answered more than one count",
+            "Run the command again",
+        )
+    if "episodes" not in counted[0]:
+        raise BackupError(
+            code,
+            "The graph copy answered without the count the query asked for",
             "Run the command again",
         )
     for entry in listing:
@@ -56,7 +66,7 @@ def engine_pass(
         relative = path.relative_to(partial).as_posix()
         if path.is_file() and relative not in {entry.path for entry in listing}:
             path.unlink()
-    return counted[0]["count(n)"]
+    return counted[0]["episodes"]
 
 
 def journal_pass(

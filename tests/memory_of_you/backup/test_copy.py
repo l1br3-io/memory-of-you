@@ -357,11 +357,11 @@ def test_a_writer_adding_or_removing_a_file_between_the_listings_refuses(
 
 
 def stub_engine(monkeypatch) -> None:
-    """An engine that counts nothing and closes: the copy-pass tests' graph is plain bytes."""
+    """An engine that counts nothing and closes: the copy-pass tests' graph is plain bytes. The count is read under the name the pass's query chooses (`episodes`)."""
 
     class Stub:
         def execute(self, query):
-            return iter([{"count(n)": 0}])
+            return iter([{"episodes": 0}])
 
         def close(self):
             pass

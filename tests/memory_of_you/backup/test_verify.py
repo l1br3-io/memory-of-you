@@ -8,11 +8,14 @@ import sqlite3
 from pathlib import Path
 from platform import python_version
 
+import pytest
 import relate
 
 from memory_of_you.backup import copy as copy_module
 from memory_of_you.backup import verify as verify_module
 from memory_of_you.backup.cli import backup
+from memory_of_you.backup.copy import make_backup
+from memory_of_you.backup.manifest import BackupError
 from memory_of_you.ingest import IngestSettings
 
 VERSIONS = {
@@ -75,6 +78,99 @@ def fake_engine(monkeypatch, spoils) -> None:
         return connection
 
     monkeypatch.setattr(verify_module.relate, "connect", connect)
+
+
+ENGINE_TEXT = "the engine broke on engine-secret-9e1c"
+COUNT_QUERY = "MATCH (n:Episodic) RETURN count(n) AS episodes"
+
+
+def a_stub_engine(monkeypatch, failing_at=None, row=None) -> dict:
+    """An engine that answers one row as the test says, or fails where the test says; what it was asked, and whether it was closed, is recorded."""
+    asked = {"queries": [], "closed": False}
+
+    class Stub:
+        def execute(self, query):
+            asked["queries"].append(query)
+            if failing_at == "count":
+                raise RuntimeError(ENGINE_TEXT)
+            return iter([{"episodes": 0} if row is None else row])
+
+        def close(self):
+            asked["closed"] = True
+            if failing_at == "close":
+                raise RuntimeError(ENGINE_TEXT)
+
+    def connect(*args, **kwargs):
+        if failing_at == "open":
+            raise RuntimeError(ENGINE_TEXT)
+        return Stub()
+
+    monkeypatch.setattr(verify_module.relate, "connect", connect)
+    return asked
+
+
+@pytest.mark.parametrize("where", ["open", "count", "close"])
+def test_an_engine_error_at_the_open_the_count_or_the_close_refuses_by_class_alone(
+    tmp_path, monkeypatch, capsys, where
+):
+    """The first test of the area (P10) is the open: `RuntimeError` is no `OperationalError`. Before Task 11 only the open was guarded, and a failure at the count left the connection open."""
+    settings = real_sources(tmp_path)
+    a_stub_engine(monkeypatch, failing_at=where)
+
+    with pytest.raises(BackupError) as raised:
+        make_backup(settings, destination(tmp_path))
+
+    assert raised.value.code == "BACKUP_VERIFY_FAILED"
+    assert raised.value.began is True
+    assert "RuntimeError" in raised.value.message
+    assert "engine broke" not in raised.value.message
+    assert not destination(tmp_path).exists()
+    assert not destination(tmp_path).with_name("backup.partial").exists()
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 1
+
+    err = capsys.readouterr().err
+    assert "moy-backup: " in err and "RuntimeError" in err
+    assert "engine broke" not in err
+
+
+def test_a_count_that_fails_after_a_good_connect_closes_the_connection(
+    tmp_path, monkeypatch
+):
+    settings = real_sources(tmp_path)
+    asked = a_stub_engine(monkeypatch, failing_at="count")
+
+    with pytest.raises(BackupError):
+        make_backup(settings, destination(tmp_path))
+
+    assert asked["closed"] is True
+
+
+def test_the_count_is_asked_for_by_a_name_the_query_chooses_and_read_by_it(
+    tmp_path, monkeypatch
+):
+    settings = real_sources(tmp_path)
+    asked = a_stub_engine(monkeypatch)
+
+    make_backup(settings, destination(tmp_path))
+
+    assert asked["queries"] == [COUNT_QUERY]
+    assert manifest_of(destination(tmp_path))["episodes"] == 0
+
+
+def test_a_row_without_the_count_is_refused_as_a_count_not_answered(
+    tmp_path, monkeypatch
+):
+    """P13: `count(n)` was a name the engine picked for the query, and a row without it was a traceback."""
+    settings = real_sources(tmp_path)
+    a_stub_engine(monkeypatch, row={"count(n)": 0})
+
+    with pytest.raises(BackupError) as raised:
+        make_backup(settings, destination(tmp_path))
+
+    assert raised.value.code == "BACKUP_VERIFY_FAILED"
+    assert "count" in raised.value.message
+    assert not destination(tmp_path).with_name("backup.partial").exists()
 
 
 def test_a_backup_of_a_real_store_and_journal_is_made_and_named(
