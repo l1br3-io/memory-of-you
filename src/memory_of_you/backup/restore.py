@@ -11,6 +11,7 @@ from memory_of_you.backup.manifest import (
     CHUNK_BYTES,
     PARTIAL_SUFFIX,
     RESTORE_DESTINATION,
+    RESTORE_FILE,
     RESTORE_IO,
     RESTORE_NO_SPACE,
     RESTORE_VERIFY_FAILED,
@@ -19,7 +20,11 @@ from memory_of_you.backup.manifest import (
     RestoreReport,
     SourceFile,
     checked_files,
+    io_hint,
+    io_message,
     read_manifest,
+    refusal_of,
+    writing,
 )
 from memory_of_you.backup.verify import engine_pass, journal_pass
 from memory_of_you.ingest import IngestSettings
@@ -34,21 +39,56 @@ def restore_backup(
     files are verified by the same passes as a backup, all or nothing, and the
     manifest is not restored: the data directory holds the graph and the
     journal, and a manifest left in it would be copied by the next backup and
-    would describe an older state.
+    would describe an older state. Whatever is raised inside the run, an
+    interrupt included, the partial directory is removed first and the run
+    refuses in the envelope.
     """
-    manifest = read_manifest(backup_dir)
-    files = checked_files(backup_dir, manifest)
-    into = into if into is not None else settings.data_dir
-    _destination(settings, into)
-    _space(into, manifest)
-    _versions_line(manifest)
-    into = into.resolve()
-    partial = into.with_name(into.name + PARTIAL_SUFFIX)
+    partial = None
+    begun = False
+    doing = "reading the manifest"
     try:
+        manifest = read_manifest(backup_dir)
+        doing = "checking the files of the backup"
+        try:
+            files = checked_files(backup_dir, manifest)
+        except OSError as failure:
+            raise BackupError(
+                RESTORE_FILE,
+                io_message(
+                    failure,
+                    source=backup_dir,
+                    partial=None,
+                    doing=doing,
+                    what="The restore",
+                ),
+                io_hint(failure, "restore"),
+            ) from None
+        into = into if into is not None else settings.data_dir
+        doing = "checking the destination"
+        _destination(settings, into)
+        doing = "counting the free space at the destination"
+        _space(into, manifest)
+        _versions_line(manifest)
+        into = into.resolve()
+        partial = into.with_name(into.name + PARTIAL_SUFFIX)
+        doing = "making the partial directory"
+        try:
+            partial.mkdir(mode=0o700)
+        except OSError as failure:
+            reason = failure.strerror or "a reason the system did not name"
+            raise BackupError(
+                RESTORE_DESTINATION,
+                f"The partial directory {partial.name} could not be made: {reason}",
+                "Make the destination's parent writable, or choose another destination",
+            ) from None
+        begun = True
+        doing = "writing the files"
         written = _write_pass(partial, backup_dir, files, manifest)
+        doing = "counting the episodes of the restored graph"
         episodes = engine_pass(
             partial, written, manifest["graph"], code=RESTORE_VERIFY_FAILED
         )
+        doing = "checking the journal copy"
         journal_pass(partial, written, manifest["journal"], code=RESTORE_VERIFY_FAILED)
         if episodes != manifest["episodes"]:
             raise BackupError(
@@ -56,16 +96,21 @@ def restore_backup(
                 f"The restored graph holds {episodes} episodes, and the manifest says {manifest['episodes']}",
                 "Run the restore again",
             )
+        doing = "reading the written files back"
         _read_back(partial, files, manifest)
+        doing = "renaming the partial directory into place"
         os.rename(partial, into)
-    except (BackupError, OSError) as failure:
-        _remove_partial(partial)
-        if isinstance(failure, OSError):
-            failure = BackupError(
-                RESTORE_IO, "A file could not be restored", "Run the restore again"
-            )
-        raise BackupError(
-            failure.code, failure.message, failure.hint, began=True
+    except BaseException as failure:  # noqa: BLE001
+        if begun:
+            _remove_partial(partial)
+        raise refusal_of(
+            failure,
+            began=begun,
+            source=backup_dir,
+            partial=partial,
+            doing=doing,
+            code=RESTORE_IO,
+            command="restore",
         ) from None
     return RestoreReport(len(files), manifest["episodes"], into)
 
@@ -134,10 +179,10 @@ def _write_pass(
 ) -> list[SourceFile]:
     """The manifest's files, written private into the partial directory, read from the backup and hashed as they go.
 
-    The partial directory is private, every file in it is private, and every
-    directory under it is private.
+    Every file in the partial directory is private, and every directory under
+    it is private. A failure the system leaves unnamed is named after the
+    file being written.
     """
-    partial.mkdir(mode=0o700)
     digests = {entry["path"]: entry["sha256"] for entry in manifest["files"]}
     written: list[SourceFile] = []
     for row in files:
@@ -147,14 +192,15 @@ def _write_pass(
             current = current / part
             current.mkdir(exist_ok=True, mode=0o700)
         digest = hashlib.sha256()
-        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "wb") as writing:
-            with (backup_dir / row.path).open("rb") as reading:
-                while chunk := reading.read(CHUNK_BYTES):
-                    digest.update(chunk)
-                    writing.write(chunk)
-            writing.flush()
-            os.fsync(writing.fileno())
+        with writing(target):
+            descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                with (backup_dir / row.path).open("rb") as reading:
+                    while chunk := reading.read(CHUNK_BYTES):
+                        digest.update(chunk)
+                        handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
         if digest.hexdigest() != digests[row.path]:
             raise BackupError(
                 RESTORE_VERIFY_FAILED,
@@ -187,4 +233,5 @@ def _remove_partial(partial: Path) -> None:
             RESTORE_IO,
             f"The partial directory {partial} could not be removed",
             "Remove it by hand, then run the restore again",
+            began=True,
         ) from None

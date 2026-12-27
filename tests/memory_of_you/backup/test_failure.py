@@ -8,9 +8,13 @@ from pathlib import Path
 import pytest
 
 from memory_of_you.backup import copy as copy_module
+from memory_of_you.backup import restore as restore_module
 from memory_of_you.backup import verify as verify_module
-from memory_of_you.backup.cli import backup
+from memory_of_you.backup.cli import backup, restore
 from memory_of_you.backup.copy import make_backup
+from memory_of_you.backup.manifest import BackupError
+from memory_of_you.backup.restore import restore_backup
+from memory_of_you.ingest import IngestSettings
 from tests.memory_of_you.backup.test_copy import (
     SENTINEL,
     at_the_command_line,
@@ -21,6 +25,8 @@ from tests.memory_of_you.backup.test_copy import (
     sources,
     stub_engine,
 )
+from tests.memory_of_you.backup.test_manifest import a_backup
+from tests.memory_of_you.backup.test_restore import into
 
 
 def exit_code_of(command) -> int:
@@ -284,3 +290,197 @@ def test_system_exit_and_generator_exit_are_raised_again_after_the_removal(
 
     assert raised.value is leaving
     assert not partial_of(destination(tmp_path)).exists()
+
+
+# The restore's safety net: the same rules, on the other command.
+
+
+def a_restorable_backup(tmp_path, monkeypatch) -> Path:
+    """A backup the restore takes all the way: one file, no journal, and an engine that counts nothing."""
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    stub_engine(monkeypatch)
+    return a_backup(tmp_path, episodes=0)[0]
+
+
+def test_an_interrupt_inside_a_restore_leaves_nothing_behind_and_exits_1(
+    tmp_path, monkeypatch, capsys
+):
+    """The first test of the area: Ctrl-C lands while the files are written."""
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(restore_module, "_write_pass", interrupt)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith("moy-restore: ")
+    assert "Interrupted" in err and "nothing is left behind" in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_an_interrupt_before_anything_is_written_exits_2(tmp_path, monkeypatch, capsys):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+
+    def interrupt(backup_dir_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(restore_module, "read_manifest", interrupt)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith("moy-restore: ") and "Interrupted" in err
+    assert not into(tmp_path).exists()
+
+
+def test_an_unexpected_error_inside_a_restore_is_named_by_its_class_alone(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError(f"the engine broke on {SENTINEL}")
+
+    monkeypatch.setattr(restore_module, "engine_pass", broken)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert "RuntimeError" in err
+    assert "the engine broke" not in err
+    assert SENTINEL not in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+@pytest.mark.parametrize(
+    "trouble, reason",
+    [
+        ("cannot be read", "Permission denied"),
+        ("vanishes between the checks", "No such file or directory"),
+    ],
+)
+def test_a_file_of_the_backup_that_cannot_be_read_or_vanishes_writes_nothing(
+    tmp_path, monkeypatch, capsys, trouble, reason
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+    file = backup_dir / "graph.rl"
+    if trouble == "cannot be read":
+        real_open = io.open
+
+        def refusing(source, mode="r", *args, **kwargs):
+            if isinstance(source, (str, Path)) and "r" in mode and Path(source) == file:
+                raise PermissionError(errno.EACCES, "Permission denied", str(source))
+            return real_open(source, mode, *args, **kwargs)
+
+        monkeypatch.setattr(io, "open", refusing)
+    else:
+        real_stat = Path.stat
+        checks = {"taken": 0}
+
+        def vanishing(self, *args, **kwargs):
+            seen = real_stat(self, *args, **kwargs)
+            # `is_file` looks first (`lstat` comes through here too, then the
+            # stat that reads the size); the file goes after that second look,
+            # before the open that reads it.
+            if self == file and kwargs.get("follow_symlinks", True):
+                checks["taken"] += 1
+                if checks["taken"] == 2:
+                    self.unlink()
+            return seen
+
+        monkeypatch.setattr(Path, "stat", vanishing)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 2
+
+    err = capsys.readouterr().err
+    assert f"moy-restore: graph.rl could not be read: {reason}" in err
+    assert str(backup_dir) not in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_file_of_the_backup_that_cannot_be_read_is_refused_as_a_file(
+    tmp_path, monkeypatch
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+    real_open = io.open
+    file = backup_dir / "graph.rl"
+
+    def refusing(source, mode="r", *args, **kwargs):
+        if isinstance(source, (str, Path)) and "r" in mode and Path(source) == file:
+            raise PermissionError(errno.EACCES, "Permission denied", str(source))
+        return real_open(source, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", refusing)
+
+    with pytest.raises(BackupError) as raised:
+        restore_backup(IngestSettings(), backup_dir, into(tmp_path))
+
+    assert raised.value.code == "RESTORE_FILE"
+    assert raised.value.began is False
+    assert raised.value.message == "graph.rl could not be read: Permission denied"
+
+
+def test_a_destination_whose_parent_cannot_take_the_partial_is_exit_2(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+    real_mkdir = Path.mkdir
+
+    def refusing(self, *args, **kwargs):
+        if self.name.endswith(".partial"):
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", refusing)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 2
+
+    err = capsys.readouterr().err
+    assert "moy-restore: " in err and "could not be made: Permission denied" in err
+    assert "by hand" not in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_disk_that_fills_while_a_file_is_written_names_the_file_and_the_reason(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+
+    def full(descriptor):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(restore_module.os, "fsync", full)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert "moy-restore: graph.rl could not be written" in err
+    assert "No space left on device" in err
+    assert "Free space" in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+@pytest.mark.parametrize("leaving", [SystemExit(3), GeneratorExit()])
+def test_system_exit_and_generator_exit_are_raised_again_after_a_restore_s_removal(
+    tmp_path, monkeypatch, leaving
+):
+    backup_dir = a_restorable_backup(tmp_path, monkeypatch)
+
+    def leave(*args, **kwargs):
+        raise leaving
+
+    monkeypatch.setattr(restore_module, "_write_pass", leave)
+
+    with pytest.raises(type(leaving)) as raised:
+        restore_backup(IngestSettings(), backup_dir, into(tmp_path))
+
+    assert raised.value is leaving
+    assert not into(tmp_path).with_name("into.partial").exists()

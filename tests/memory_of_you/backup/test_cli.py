@@ -14,7 +14,13 @@ from memory_of_you.backup.cli import (
     backup,
     restore,
 )
-from memory_of_you.backup.manifest import IO, UNSAFE_ENTRY, BackupError
+from memory_of_you.backup.manifest import (
+    IO,
+    RESTORE_FILE,
+    RESTORE_IO,
+    UNSAFE_ENTRY,
+    BackupError,
+)
 from tests.memory_of_you.backup.test_copy import SENTINEL
 
 
@@ -58,24 +64,41 @@ def test_a_missing_destination_argument_exits_2(capsys):
 
 
 @pytest.mark.parametrize(
-    "code, began, expected",
+    "command, called, arguments, code_of_a_run, code_of_the_pre_flight",
     [
-        (IO, False, 2),  # a code that read as "the run began" until 2026-12-27
-        (UNSAFE_ENTRY, True, 1),  # a code of the pre-flight
+        ("backup", "make_backup", lambda root: [str(root / "made")], IO, UNSAFE_ENTRY),
+        (
+            "restore",
+            "restore_backup",
+            lambda root: [str(root / "backup"), str(root / "into")],
+            RESTORE_IO,
+            RESTORE_FILE,
+        ),
     ],
 )
+@pytest.mark.parametrize("began, expected", [(False, 2), (True, 1)])
 def test_the_exit_code_follows_began_and_nothing_else(
-    tmp_path, monkeypatch, code, began, expected
+    tmp_path,
+    monkeypatch,
+    command,
+    called,
+    arguments,
+    code_of_a_run,
+    code_of_the_pre_flight,
+    began,
+    expected,
 ):
+    """For neither command does the code choose: a code that read as "the run began" until 2026-12-27 exits 2 when the run had not begun, and a code of the pre-flight exits 1 when it had."""
     (tmp_path / "data").mkdir()
     monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    code = code_of_the_pre_flight if began else code_of_a_run
 
-    def refuse(settings, destination):
+    def refuse(*args):
         raise BackupError(code, "a message", "a hint", began=began)
 
-    monkeypatch.setattr(cli_module, "make_backup", refuse)
+    monkeypatch.setattr(cli_module, called, refuse)
 
-    assert backup([str(tmp_path / "backup")]) == expected
+    assert getattr(cli_module, command)(arguments(tmp_path)) == expected
 
 
 def test_began_is_false_by_default_and_the_tuple_of_codes_has_left():
