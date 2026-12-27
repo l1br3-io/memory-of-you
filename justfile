@@ -103,3 +103,11 @@ serve host='127.0.0.1' port='8000':
 # Open the app in the default browser (requires the server running).
 open host='127.0.0.1' port='8000':
     uv run moy-open --host {{host}} --port {{port}}
+
+# Back up the whole data directory into a new directory.
+backup *args:
+    uv run moy-backup {{args}}
+
+# Restore a backup into a new directory (a second argument names it; none means the data directory).
+restore *args:
+    uv run moy-restore {{args}}

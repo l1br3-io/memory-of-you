@@ -19,6 +19,8 @@ dependencies = [
 [project.scripts]
 moy-ingest = "memory_of_you.ingest.cli:main"
 moy-open = "memory_of_you.api.open_page:main"
+moy-backup = "memory_of_you.backup.cli:backup"
+moy-restore = "memory_of_you.backup.cli:restore"
 
 [build-system]
 requires = ["uv_build>=0.13.6,<0.14.0"]
