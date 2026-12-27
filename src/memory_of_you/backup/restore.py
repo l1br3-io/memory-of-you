@@ -61,10 +61,12 @@ def restore_backup(
     except (BackupError, OSError) as failure:
         _remove_partial(partial)
         if isinstance(failure, OSError):
-            raise BackupError(
+            failure = BackupError(
                 RESTORE_IO, "A file could not be restored", "Run the restore again"
-            ) from None
-        raise
+            )
+        raise BackupError(
+            failure.code, failure.message, failure.hint, began=True
+        ) from None
     return RestoreReport(len(files), manifest["episodes"], into)
 
 

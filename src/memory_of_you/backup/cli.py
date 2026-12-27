@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from memory_of_you.backup.copy import make_backup
-from memory_of_you.backup.manifest import BEGAN
+from memory_of_you.backup.manifest import BackupError
 from memory_of_you.backup.restore import restore_backup
 from memory_of_you.errors import MoyError
 from memory_of_you.guard import prepare_process
@@ -34,8 +34,7 @@ def backup(argv: Sequence[str] | None = None) -> int:
         prepare_process(settings)
         report = make_backup(settings, arguments.destination)
     except MoyError as error:
-        exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
-        return _refuse("moy-backup", error.message, error.hint, exit_code)
+        return _refuse("moy-backup", error.message, error.hint, _exit_code_of(error))
     print(_report(report))
     return MADE
 
@@ -55,8 +54,7 @@ def restore(argv: Sequence[str] | None = None) -> int:
         prepare_process(settings)
         report = restore_backup(settings, arguments.backup, arguments.into)
     except MoyError as error:
-        exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
-        return _refuse("moy-restore", error.message, error.hint, exit_code)
+        return _refuse("moy-restore", error.message, error.hint, _exit_code_of(error))
     print(
         f"Restored: {report.files} files, {report.episodes} episodes into "
         f"{report.destination}"
@@ -113,6 +111,13 @@ def _size(total: int) -> str:
     if mib >= 1024:
         return f"{mib / 1024:.1f} GiB"
     return f"{mib:.1f} MiB"
+
+
+def _exit_code_of(error: MoyError) -> int:
+    """The exit code follows the run's state, not the error's code: 1 when the run had made its partial directory, 2 when it had not."""
+    if isinstance(error, BackupError) and error.began:
+        return REFUSED_OWN_RESULT
+    return COULD_NOT_START
 
 
 def _refuse(

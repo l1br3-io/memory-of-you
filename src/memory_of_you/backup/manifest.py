@@ -1,10 +1,12 @@
 """The manifest of a backup, and the vocabulary the package shares: the error, the codes, the names a copy and a restore both speak."""
 
+import errno
 import hashlib
 import json
 import os
 import platform
 import re
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.metadata import version as package_version
 from pathlib import Path
@@ -36,8 +38,22 @@ RESTORE_NO_SPACE = "RESTORE_NO_SPACE"
 RESTORE_VERIFY_FAILED = "RESTORE_VERIFY_FAILED"
 RESTORE_IO = "RESTORE_IO"
 
-# The codes a run that began refuses its own result with; the rest could not begin.
-BEGAN = (CHANGED, VERIFY_FAILED, IO, RESTORE_VERIFY_FAILED, RESTORE_IO)
+# The codes of the pre-flights. One of their rules that trips during a run
+# means the sources changed under the copy.
+PRE_FLIGHT = (
+    NOTHING_TO_COPY,
+    SOURCE_OUTSIDE,
+    UNSAFE_ENTRY,
+    DESTINATION,
+    NO_SPACE,
+    RESTORE_MANIFEST,
+    RESTORE_FILE,
+    RESTORE_DESTINATION,
+    RESTORE_NO_SPACE,
+)
+
+# The hint of every refusal that means a source moved while it was read.
+STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
 
 # The keys of the Contract's shape, with the kinds of their values.
 SHAPE = (
@@ -52,7 +68,11 @@ SHAPE = (
 
 
 class BackupError(MoyError):
-    """A refusal or a failure of the backup or the restore: a stable code, a safe message, a hint."""
+    """A refusal or a failure of the backup or the restore: a stable code, a safe message, a hint, and whether the run had made its partial directory when it was raised."""
+
+    def __init__(self, code: str, message: str, hint: str = "", *, began: bool = False):
+        super().__init__(code, message, hint)
+        self.began = began
 
 
 class SourceFile(NamedTuple):
@@ -274,6 +294,122 @@ def checked_files(backup_dir: Path, manifest: dict) -> list[ManifestFile]:
                     "Check the backup, or make a new one",
                 )
     return rows
+
+
+@contextmanager
+def writing(path: Path):
+    """Name the file in a failure the system leaves unnamed: a write that runs out of space names none."""
+    try:
+        yield
+    except OSError as failure:
+        if failure.filename is None:
+            failure.filename = str(path)
+        raise
+
+
+def io_message(
+    failure: OSError,
+    *,
+    source: Path,
+    partial: Path | None,
+    doing: str,
+    what: str,
+) -> str:
+    """What an I/O failure says: the file by relative path and the system's reason, never `str(error)`.
+
+    A path under the sources could not be read, a path under the partial
+    directory could not be written or read back, and a failure that names no
+    path says what the run was doing.
+    """
+    reason = failure.strerror or "a reason the system did not name"
+    if failure.filename is not None:
+        file = Path(os.path.abspath(os.fsdecode(failure.filename)))
+        root = Path(os.path.abspath(source))
+        if file.is_relative_to(root):
+            return f"{file.relative_to(root).as_posix()} could not be read: {reason}"
+        if partial is not None:
+            root = Path(os.path.abspath(partial))
+            if file == root:
+                return (
+                    f"The partial directory {partial.name} could not be renamed "
+                    f"into place: {reason}"
+                )
+            if file.is_relative_to(root):
+                return (
+                    f"{file.relative_to(root).as_posix()} could not be written or "
+                    f"read back: {reason}"
+                )
+    return f"{what} could not go on while {doing}: {reason}"
+
+
+def io_hint(failure: OSError, command: str) -> str:
+    """What to do about an I/O failure: free the space when the disk is full, otherwise run again and look at what was named."""
+    if failure.errno in (errno.ENOSPC, errno.EDQUOT):
+        return f"Free space at the destination, then run the {command} again"
+    return (
+        f"Run the {command} again; if it fails the same way, look at what the "
+        "message names"
+    )
+
+
+def refusal_of(
+    failure: BaseException,
+    *,
+    began: bool,
+    source: Path,
+    partial: Path | None,
+    doing: str,
+    code: str,
+    command: str,
+) -> BaseException:
+    """The refusal a run raises for whatever crossed its edge: a code the tables have a row for goes on as it was, with the run's state, and the rest is said without a word of its text.
+
+    `SystemExit` and `GeneratorExit` come back as they are, to be raised again.
+    """
+    if isinstance(failure, (SystemExit, GeneratorExit)):
+        return failure
+    if isinstance(failure, BackupError):
+        if not began:
+            return failure
+        if failure.code in PRE_FLIGHT:
+            return BackupError(
+                CHANGED,
+                f"The data directory changed while it was copied: {failure.message}",
+                STABILITY_HINT,
+                began=True,
+            )
+        return BackupError(failure.code, failure.message, failure.hint, began=True)
+    if isinstance(failure, OSError):
+        return BackupError(
+            code,
+            io_message(
+                failure,
+                source=source,
+                partial=partial,
+                doing=doing,
+                what=f"The {command}",
+            ),
+            io_hint(failure, command),
+            began=began,
+        )
+    if isinstance(failure, KeyboardInterrupt):
+        if began:
+            return BackupError(
+                code,
+                "Interrupted, and nothing is left behind",
+                f"Run the {command} again",
+                began=True,
+            )
+        return BackupError(
+            code, "Interrupted before anything was written", f"Run the {command} again"
+        )
+    return BackupError(
+        code,
+        f"An unexpected error ({type(failure).__name__}) stopped the {command}",
+        f"Run the {command} again; if it stops the same way, the class name is "
+        "what to report",
+        began=began,
+    )
 
 
 def _versions() -> dict[str, str]:

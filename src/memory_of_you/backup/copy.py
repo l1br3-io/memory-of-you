@@ -17,11 +17,13 @@ from memory_of_you.backup.manifest import (
     PARTIAL_SUFFIX,
     SOURCE_OUTSIDE,
     SPACE_MARGIN_BYTES,
+    STABILITY_HINT,
     UNSAFE_ENTRY,
     VERIFY_FAILED,
     BackupError,
     BackupReport,
     SourceFile,
+    refusal_of,
     write_manifest,
 )
 from memory_of_you.backup.verify import engine_pass, journal_pass
@@ -29,30 +31,51 @@ from memory_of_you.ingest import IngestSettings
 
 EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
 
-_STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
-
 
 def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
     """Check the sources and the destination first, then copy, and name the copy a backup only after every pass has verified it.
 
-    A copy that any pass refuses is removed, and nothing that existed before
-    the run is written or removed.
+    Whatever is raised inside the run, an interrupt included, the partial
+    directory is removed first and the run refuses in the envelope. Nothing
+    that existed before the run is written or removed.
     """
-    listing = list_sources(settings)
-    _destination(settings, destination)
-    _space(destination, listing)
-    destination = destination.resolve()
-    partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
-    graph_relative = _relative(settings, settings.graph_file)
-    journal_relative = _relative(settings, settings.journal_file)
-    if not any(entry.path == journal_relative for entry in listing):
-        journal_relative = None
+    partial = None
+    begun = False
+    doing = "listing the sources"
     try:
+        listing = list_sources(settings)
+        doing = "checking the destination"
+        _destination(settings, destination)
+        doing = "counting the free space at the destination"
+        _space(destination, listing)
+        destination = destination.resolve()
+        partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
+        graph_relative = _relative(settings, settings.graph_file)
+        journal_relative = _relative(settings, settings.journal_file)
+        if not any(entry.path == journal_relative for entry in listing):
+            journal_relative = None
+        doing = "making the partial directory"
+        try:
+            partial.mkdir(mode=0o700)
+        except OSError as failure:
+            reason = failure.strerror or "a reason the system did not name"
+            raise BackupError(
+                DESTINATION,
+                f"The partial directory {partial.name} could not be made: {reason}",
+                "Make the destination's parent writable, or choose another destination",
+            ) from None
+        begun = True
+        doing = "copying the files"
         digests = _copy_pass(partial, settings, listing)
+        doing = "checking that the sources stayed the same"
         _stability(settings, listing, digests)
+        doing = "counting the episodes of the graph copy"
         episodes = engine_pass(partial, listing, graph_relative)
+        doing = "checking the journal copy"
         journal_pass(partial, listing, journal_relative)
+        doing = "reading the copy back"
         _read_back(partial, listing, digests)
+        doing = "writing the manifest"
         report = write_manifest(
             partial,
             destination,
@@ -62,13 +85,18 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
             graph_relative,
             journal_relative,
         )
-    except (BackupError, OSError) as failure:
-        _remove_partial(partial)
-        if isinstance(failure, OSError):
-            raise BackupError(
-                IO, "A file could not be copied", "Run the backup again"
-            ) from None
-        raise
+    except BaseException as failure:  # noqa: BLE001
+        if begun:
+            _remove_partial(partial)
+        raise refusal_of(
+            failure,
+            began=begun,
+            source=settings.data_dir,
+            partial=partial,
+            doing=doing,
+            code=IO,
+            command="backup",
+        ) from None
     _warn_modes(destination)
     return report
 
@@ -213,10 +241,9 @@ def _copy_pass(
 ) -> dict[str, str]:
     """Every file of the listing, read in chunks, written as they come, hashed as it goes.
 
-    The partial directory is private, every file in it is private, and every
-    directory under it is private.
+    Every file in the partial directory is private, and every directory under
+    it is private.
     """
-    partial.mkdir(mode=0o700)
     digests: dict[str, str] = {}
     for entry in listing:
         target = partial / entry.path
@@ -255,12 +282,12 @@ def _stability(
         raise BackupError(
             CHANGED,
             "The data directory changed while it was copied: the listing differs",
-            _STABILITY_HINT,
+            STABILITY_HINT,
         )
     for entry in listing:
         if _digest_of(settings.data_dir / entry.path) != digests[entry.path]:
             raise BackupError(
-                CHANGED, f"{entry.path} changed while it was copied", _STABILITY_HINT
+                CHANGED, f"{entry.path} changed while it was copied", STABILITY_HINT
             )
 
 
@@ -296,6 +323,7 @@ def _remove_partial(partial: Path) -> None:
             IO,
             f"The partial directory {partial} could not be removed",
             "Remove it by hand, then run the backup again",
+            began=True,
         ) from None
 
 

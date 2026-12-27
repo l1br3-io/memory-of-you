@@ -11,6 +11,7 @@ from memory_of_you.backup.manifest import (
     VERIFY_FAILED,
     BackupError,
     SourceFile,
+    writing,
 )
 
 
@@ -67,7 +68,8 @@ def journal_pass(
     """A copy of the journal copy, beside its `-wal` and `-shm` siblings when they travelled, answers exactly one row holding `ok`.
 
     The check runs in `.check` inside the partial directory, which is removed
-    after; the command's own copies are never opened by SQLite.
+    after; the command's own copies are never opened by SQLite. A copy that
+    fails is named after its file of the listing, not after the check.
     """
     if journal_relative is None:
         return
@@ -83,7 +85,8 @@ def journal_pass(
                 continue
             target = check / name
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            shutil.copyfile(partial / name, target)
+            with writing(partial / name):
+                shutil.copyfile(partial / name, target)
         try:
             connection = sqlite3.connect(check / journal_relative)
             try:

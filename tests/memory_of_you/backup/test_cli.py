@@ -5,6 +5,8 @@ import sqlite3
 import pytest
 import relate
 
+from memory_of_you.backup import cli as cli_module
+from memory_of_you.backup import manifest as manifest_module
 from memory_of_you.backup.cli import (
     COULD_NOT_START,
     MADE,
@@ -12,7 +14,7 @@ from memory_of_you.backup.cli import (
     backup,
     restore,
 )
-from memory_of_you.backup.manifest import BEGAN
+from memory_of_you.backup.manifest import IO, UNSAFE_ENTRY, BackupError
 from tests.memory_of_you.backup.test_copy import SENTINEL
 
 
@@ -55,15 +57,31 @@ def test_a_missing_destination_argument_exits_2(capsys):
     assert "destination" in capsys.readouterr().err
 
 
-def test_the_codes_that_mean_a_run_began_are_exactly_the_contracts():
-    """The two exit tables, read in one place: the codes that refuse a run's own result, and no others."""
-    assert set(BEGAN) == {
-        "BACKUP_CHANGED",
-        "BACKUP_VERIFY_FAILED",
-        "BACKUP_IO",
-        "RESTORE_VERIFY_FAILED",
-        "RESTORE_IO",
-    }
+@pytest.mark.parametrize(
+    "code, began, expected",
+    [
+        (IO, False, 2),  # a code that read as "the run began" until 2026-12-27
+        (UNSAFE_ENTRY, True, 1),  # a code of the pre-flight
+    ],
+)
+def test_the_exit_code_follows_began_and_nothing_else(
+    tmp_path, monkeypatch, code, began, expected
+):
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+
+    def refuse(settings, destination):
+        raise BackupError(code, "a message", "a hint", began=began)
+
+    monkeypatch.setattr(cli_module, "make_backup", refuse)
+
+    assert backup([str(tmp_path / "backup")]) == expected
+
+
+def test_began_is_false_by_default_and_the_tuple_of_codes_has_left():
+    """The three exit codes, and the flag that chooses between the last two."""
+    assert BackupError(IO, "a message").began is False
+    assert not hasattr(manifest_module, "BEGAN")
     assert (MADE, REFUSED_OWN_RESULT, COULD_NOT_START) == (0, 1, 2)
 
 
