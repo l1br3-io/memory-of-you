@@ -1,10 +1,16 @@
-"""The restore's destination and command line: nothing is written before the whole backup is checked, and a refusal leaves the destination absent. Every test works on directories it made itself."""
+"""The restore's destination, its command line, and its writing half: nothing is written before the whole backup is checked, what is written is verified, and a refusal leaves nothing behind. Every test works on directories it made itself."""
 
+import json
+import shutil
+import sqlite3
+import stat
 from collections import namedtuple
 from pathlib import Path
 
 import pytest
+import relate
 
+from memory_of_you.backup import verify as verify_module
 from memory_of_you.backup.cli import restore
 from memory_of_you.backup.manifest import SPACE_MARGIN_BYTES, BackupError
 from memory_of_you.backup.restore import restore_backup
@@ -130,3 +136,125 @@ def test_a_refusal_names_itself_as_a_restore(tmp_path, capsys):
     err = capsys.readouterr().err
     assert err.startswith("moy-restore: ")
     assert not list(existing.iterdir())
+
+
+def real_backup(tmp_path, monkeypatch, capsys=None) -> Path:
+    """A backup of a real store of three Episodic nodes and a real journal, made by the command itself.
+
+    The backup's own report line is not the test's subject, so a test that
+    reads the captured output hands its capsys in and it is consumed here.
+    """
+    from tests.memory_of_you.backup.test_verify import real_sources
+
+    settings = real_sources(tmp_path)
+    monkeypatch.setenv("MOY_DATA_DIR", str(settings.data_dir))
+    backup_cli = tmp_path / "backup"
+
+    from memory_of_you.backup.cli import backup
+
+    assert backup([str(backup_cli)]) == 0
+    if capsys is not None:
+        capsys.readouterr()
+    return backup_cli
+
+
+def test_a_backup_of_a_real_store_restores_all_or_nothing(
+    tmp_path, monkeypatch, capsys
+):
+    backup = real_backup(tmp_path, monkeypatch, capsys)
+
+    assert restore([str(backup), str(into(tmp_path))]) == 0
+
+    made = into(tmp_path)
+    assert stat.S_IMODE(made.stat().st_mode) == 0o700
+    assert stat.S_IMODE((made / "graph.rl").stat().st_mode) == 0o600
+    assert not (made / "manifest.json").exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+    captured = capsys.readouterr()
+    assert captured.out == f"Restored: 2 files, 3 episodes into {made}\n"
+    assert captured.err == ""
+
+    connection = relate.connect(str(made / "graph.rl"), read_only=True)
+    try:
+        counted = list(connection.execute("MATCH (n:Episodic) RETURN count(n)"))
+    finally:
+        connection.close()
+    assert counted == [{"count(n)": 3}]
+    reader = sqlite3.connect(made / "ingest.db")
+    try:
+        assert reader.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reader.close()
+
+
+def test_a_manifest_whose_episode_count_was_edited_is_exit_1(
+    tmp_path, monkeypatch, capsys
+):
+    backup = real_backup(tmp_path, monkeypatch)
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    manifest["episodes"] = 9
+    (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert restore([str(backup), str(into(tmp_path))]) == 1
+
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_graph_that_cannot_be_restored_is_exit_1_and_leaves_nothing(
+    tmp_path, monkeypatch
+):
+    backup, _ = a_backup(tmp_path)
+
+    assert restore([str(backup), str(into(tmp_path))]) == 1
+
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_journal_that_fails_its_check_on_restore_is_exit_1(
+    tmp_path, monkeypatch, capsys
+):
+    backup = real_backup(tmp_path, monkeypatch)
+    real_copyfile = shutil.copyfile
+
+    def corrupts(source, target):
+        real_copyfile(source, target)
+        if ".check" in Path(target).parts:
+            with open(target, "r+b") as handle:
+                handle.write(b"not a database")
+
+    monkeypatch.setattr(verify_module.shutil, "copyfile", corrupts)
+
+    assert restore([str(backup), str(into(tmp_path))]) == 1
+
+    assert "integrity check" in capsys.readouterr().err
+    assert not into(tmp_path).exists()
+
+
+def test_a_relate_db_version_apart_is_named_and_the_restore_goes_on(
+    tmp_path, monkeypatch, capsys
+):
+    backup = real_backup(tmp_path, monkeypatch)
+    manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    manifest["versions"]["relate-db"] = "9.9.9"
+    (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert restore([str(backup), str(into(tmp_path))]) == 0
+
+    err = capsys.readouterr().err
+    assert "9.9.9" in err and "1.0.1" in err
+    assert "just serve" in err
+    assert into(tmp_path).exists()
+
+
+def test_with_no_into_the_data_directory_is_restored(tmp_path, monkeypatch, capsys):
+    backup = real_backup(tmp_path, monkeypatch, capsys)
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "restored-data"))
+
+    assert restore([str(backup)]) == 0
+
+    made = tmp_path / "restored-data"
+    assert (made / "graph.rl").is_file()
+    assert (made / "ingest.db").is_file()
+    assert capsys.readouterr().out == f"Restored: 2 files, 3 episodes into {made}\n"

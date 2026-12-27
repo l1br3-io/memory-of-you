@@ -53,10 +53,14 @@ def restore(argv: Sequence[str] | None = None) -> int:
         )
     try:
         prepare_process(settings)
-        restore_backup(settings, arguments.backup, arguments.into)
+        report = restore_backup(settings, arguments.backup, arguments.into)
     except MoyError as error:
         exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
         return _refuse("moy-restore", error.message, error.hint, exit_code)
+    print(
+        f"Restored: {report.files} files, {report.episodes} episodes into "
+        f"{report.destination}"
+    )
     return MADE
 
 

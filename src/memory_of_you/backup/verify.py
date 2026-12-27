@@ -1,4 +1,4 @@
-"""The engine and the journal verify the copy: the store is opened read-only and counted, the journal answers `ok` to SQLite's own check, both on copies alone."""
+"""The engine and the journal verify the copy: the store is opened read-only and counted, the journal answers `ok` to SQLite's own check, both on copies alone. A backup and a restore run the same passes and name their refusals with their own codes."""
 
 import shutil
 import sqlite3
@@ -14,7 +14,12 @@ from memory_of_you.backup.manifest import (
 )
 
 
-def engine_pass(partial: Path, listing: list[SourceFile], graph_relative: str) -> int:
+def engine_pass(
+    partial: Path,
+    listing: list[SourceFile],
+    graph_relative: str,
+    code: str = VERIFY_FAILED,
+) -> int:
     """The engine opens the graph copy read-only in the default namespace, counts the episodes, and the copy is left as it was found.
 
     Only the error's class name is said when the copy cannot be opened. A file
@@ -25,9 +30,9 @@ def engine_pass(partial: Path, listing: list[SourceFile], graph_relative: str) -
         connection = relate.connect(str(partial / graph_relative), read_only=True)
     except relate.OperationalError as error:
         raise BackupError(
-            VERIFY_FAILED,
+            code,
             f"The graph copy could not be opened ({type(error).__name__})",
-            "Run the backup again",
+            "Run the command again",
         ) from None
     try:
         counted = list(connection.execute("MATCH (n:Episodic) RETURN count(n)"))
@@ -35,16 +40,16 @@ def engine_pass(partial: Path, listing: list[SourceFile], graph_relative: str) -
         connection.close()
     if len(counted) != 1:
         raise BackupError(
-            VERIFY_FAILED,
+            code,
             "The graph copy answered more than one count",
-            "Run the backup again",
+            "Run the command again",
         )
     for entry in listing:
         if not (partial / entry.path).is_file():
             raise BackupError(
-                VERIFY_FAILED,
+                code,
                 f"{entry.path} is gone from the copy",
-                "Run the backup again",
+                "Run the command again",
             )
     for path in sorted(partial.rglob("*")):
         relative = path.relative_to(partial).as_posix()
@@ -54,12 +59,15 @@ def engine_pass(partial: Path, listing: list[SourceFile], graph_relative: str) -
 
 
 def journal_pass(
-    partial: Path, listing: list[SourceFile], journal_relative: str | None
+    partial: Path,
+    listing: list[SourceFile],
+    journal_relative: str | None,
+    code: str = VERIFY_FAILED,
 ) -> None:
     """A copy of the journal copy, beside its `-wal` and `-shm` siblings when they travelled, answers exactly one row holding `ok`.
 
     The check runs in `.check` inside the partial directory, which is removed
-    after; the backup's own copies are never opened by SQLite.
+    after; the command's own copies are never opened by SQLite.
     """
     if journal_relative is None:
         return
@@ -84,15 +92,15 @@ def journal_pass(
                 connection.close()
         except sqlite3.Error:
             raise BackupError(
-                VERIFY_FAILED,
+                code,
                 "The journal copy does not pass SQLite's integrity check",
-                "Run the backup again",
+                "Run the command again",
             ) from None
     finally:
         shutil.rmtree(check, ignore_errors=True)
     if rows != [("ok",)]:
         raise BackupError(
-            VERIFY_FAILED,
+            code,
             "The journal copy does not pass SQLite's integrity check",
-            "Run the backup again",
+            "Run the command again",
         )

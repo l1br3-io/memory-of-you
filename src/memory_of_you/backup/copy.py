@@ -8,6 +8,7 @@ from pathlib import Path
 
 from memory_of_you.backup.manifest import (
     CHANGED,
+    CHUNK_BYTES,
     DESTINATION,
     IO,
     MANIFEST_NAME,
@@ -27,7 +28,6 @@ from memory_of_you.backup.verify import engine_pass, journal_pass
 from memory_of_you.ingest import IngestSettings
 
 EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
-CHUNK_BYTES = 1 << 20
 
 _STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
 
