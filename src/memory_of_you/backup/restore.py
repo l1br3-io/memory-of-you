@@ -69,7 +69,7 @@ def restore_backup(
             ) from None
         into = into if into is not None else settings.data_dir
         doing = "checking the destination"
-        _destination(settings, into)
+        _destination(settings, backup_dir, into)
         doing = "counting the free space at the destination"
         _space(into, manifest, files)
         _versions_line(manifest)
@@ -119,8 +119,8 @@ def restore_backup(
     return RestoreReport(len(files), manifest["episodes"], into)
 
 
-def _destination(settings: IngestSettings, into: Path) -> None:
-    """The destination must be absent, with an existing parent, and no leftover partial beside it."""
+def _destination(settings: IngestSettings, backup_dir: Path, into: Path) -> None:
+    """The destination must be absent, with an existing parent and no leftover partial beside it, and neither under a `.git` entry nor inside the backup directory; the data directory is the one exception to the rule of `.git`."""
     if os.path.lexists(into):
         raise BackupError(
             RESTORE_DESTINATION,
@@ -134,14 +134,24 @@ def _destination(settings: IngestSettings, into: Path) -> None:
             f"The destination's parent {resolved.parent} does not exist",
             "Make the parent directory, or choose a destination whose parent exists",
         )
-    partial = into.with_name(into.name + PARTIAL_SUFFIX)
-    if os.path.lexists(partial):
+    data = settings.data_dir.resolve()
+    if resolved.is_relative_to(backup_dir.resolve()):
         raise BackupError(
             RESTORE_DESTINATION,
-            f"A leftover {partial.name} from an earlier run is beside the destination",
-            "Remove it or choose another destination; this run did not touch it",
+            f"The destination {into} lies inside the backup directory",
+            "Restore into a directory outside the backup, which a restore reads and must not change",
         )
-    if resolved == settings.data_dir.resolve():
+    # The data directory usually sits inside the checkout, under the
+    # repository's `.git`, which the repository's `.gitignore` ignores.
+    if resolved != data:
+        for ancestor in (resolved.parent, *resolved.parent.parents):
+            if os.path.lexists(ancestor / ".git"):
+                raise BackupError(
+                    RESTORE_DESTINATION,
+                    f"A .git entry sits at or above the destination's parent ({ancestor})",
+                    "A restore holds the whole graph, and a repository is one `git add` from taking it; choose a destination outside any repository",
+                )
+    if resolved == data:
         for name, file in (
             ("the graph file", settings.graph_file),
             ("the journal file", settings.journal_file),
@@ -152,6 +162,13 @@ def _destination(settings: IngestSettings, into: Path) -> None:
                     f"{name} is configured outside the data directory",
                     "Point MOY_GRAPH_PATH and MOY_JOURNAL_PATH inside the data directory, or restore into another directory",
                 )
+    partial = into.with_name(into.name + PARTIAL_SUFFIX)
+    if os.path.lexists(partial):
+        raise BackupError(
+            RESTORE_DESTINATION,
+            f"A leftover {partial.name} from an earlier run is beside the destination",
+            "Remove it or choose another destination; this run did not touch it",
+        )
 
 
 def _space(into: Path, manifest: dict, files: list) -> None:

@@ -18,6 +18,7 @@ from memory_of_you.ingest import IngestSettings
 from tests.memory_of_you.backup.test_copy import (
     a_free_space_of,
     hold_a_wal_journal_open,
+    snapshot,
 )
 from tests.memory_of_you.backup.test_manifest import a_backup
 from tests.memory_of_you.backup.test_verify import real_sources
@@ -288,3 +289,72 @@ def test_with_no_into_the_data_directory_is_restored(tmp_path, monkeypatch, caps
     assert (made / "graph.rl").is_file()
     assert (made / "ingest.db").is_file()
     assert capsys.readouterr().out == f"Restored: 2 files, 3 episodes into {made}\n"
+
+
+def test_a_destination_under_a_git_entry_is_refused_before_anything_is_written(
+    tmp_path, monkeypatch, capsys
+):
+    """The first test of the area (P11a): a backup refuses a destination under a `.git` entry, since a repository is one `git add` from taking the graph, and a restore went there."""
+    backup = real_backup(tmp_path, monkeypatch, capsys)
+    (tmp_path / ".git").mkdir()
+    target = into(tmp_path)
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    before = snapshot(backup)
+
+    assert restore([str(backup), str(target)]) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "moy-restore: A .git entry sits at or above the destination's parent ("
+    )
+    # The hint says why.
+    assert (
+        "Hint: A restore holds the whole graph, and a repository is one `git add` "
+        "from taking it; choose a destination outside any repository\n"
+    ) in err
+    assert not target.exists()
+    assert not target.with_name("into.partial").exists()
+    assert snapshot(backup) == before
+
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    deeper = tmp_path / "a" / "b" / "into"
+    assert restore([str(backup), str(deeper)]) == 2
+    assert not deeper.exists()
+
+    error = refused(IngestSettings(), backup, target)
+    assert error.code == "RESTORE_DESTINATION"
+    assert error.began is False
+
+
+def test_the_data_directory_under_a_git_entry_is_the_one_exception(
+    tmp_path, monkeypatch, capsys
+):
+    """The data directory usually sits inside the checkout, under the repository's `.git`, which the repository's `.gitignore` ignores: a restore into it goes on, as today."""
+    backup = real_backup(tmp_path, monkeypatch, capsys)
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+    data = checkout / "data"
+    monkeypatch.setenv("MOY_DATA_DIR", str(data))
+
+    assert restore([str(backup)]) == 0
+
+    assert (data / "graph.rl").is_file()
+
+
+def test_a_destination_inside_the_backup_directory_is_refused_and_the_backup_untouched(
+    tmp_path, monkeypatch, capsys
+):
+    """P11b: `into` inside the backup directory, which would then hold what was restored from it."""
+    backup = real_backup(tmp_path, monkeypatch, capsys)
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    target = backup / "restored"
+    before = snapshot(backup)
+
+    assert restore([str(backup), str(target)]) == 2
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        f"moy-restore: The destination {target} lies inside the backup directory"
+    )
+    assert not target.exists()
+    assert snapshot(backup) == before
