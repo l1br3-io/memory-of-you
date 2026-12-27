@@ -1,13 +1,16 @@
-"""The refusals of a backup: what must not be backed up is refused before anything is read, and a refusal leaves nothing behind. Every test works on directories it made itself."""
+"""The refusals and the passes of a backup: what must not be backed up is refused before anything is read; what is copied is read again and read back, and a refusal leaves nothing behind. Every test works on directories it made itself."""
 
-import builtins
+import hashlib
+import io
 import os
 import socket
+import stat
 from collections import namedtuple
 from pathlib import Path
 
 import pytest
 
+from memory_of_you.backup import copy as copy_module
 from memory_of_you.backup.cli import backup
 from memory_of_you.backup.copy import (
     SPACE_MARGIN_BYTES,
@@ -18,13 +21,19 @@ from memory_of_you.backup.copy import (
 )
 from memory_of_you.ingest import IngestSettings
 
+# Planted in the fake graph file and in the fake journal row: no line of
+# stdout, stderr or the captured log in any test of this area may hold it.
+SENTINEL = "sentinel-personal-4b2d"
+GRAPH_BYTES = b"store bytes: " + SENTINEL.encode()
+JOURNAL_BYTES = b"journal row: " + SENTINEL.encode()
+
 
 def sources(tmp_path: Path, **overrides) -> IngestSettings:
     """A data directory a backup would accept, at `tmp_path/data`: the destination the tests aim at stays beside it, never inside it."""
     data = tmp_path / "data"
     data.mkdir(parents=True, exist_ok=True)
-    (data / "graph.rl").write_bytes(b"store bytes")
-    (data / "ingest.db").write_bytes(b"journal bytes")
+    (data / "graph.rl").write_bytes(GRAPH_BYTES)
+    (data / "ingest.db").write_bytes(JOURNAL_BYTES)
     return IngestSettings(data_dir=data, **overrides)
 
 
@@ -40,21 +49,32 @@ def refused(settings: IngestSettings, destination: Path) -> BackupError:
     return caught.value
 
 
+def at_the_command_line(monkeypatch, settings: IngestSettings) -> None:
+    """The environment a command-line run reads: the data directory of this test."""
+    monkeypatch.setenv("MOY_DATA_DIR", str(settings.data_dir))
+
+
+def record_opens(monkeypatch) -> list[str]:
+    """Every `open` of the run, by path: `Path.open` holds `io.open` itself, so that is the name patched."""
+    opened: list[str] = []
+    real_open = io.open
+
+    def recording(file, *args, **kwargs):
+        opened.append(str(file))
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", recording)
+    return opened
+
+
 def test_a_symlink_under_the_data_directory_is_refused_before_any_file_is_read(
     tmp_path, monkeypatch, capsys
 ):
     settings = sources(tmp_path)
     (settings.data_dir / "sub").mkdir()
     os.symlink("graph.rl", settings.data_dir / "sub" / "link")
-
-    opened: list[str] = []
-    real_open = builtins.open
-
-    def recording(file, *args, **kwargs):
-        opened.append(str(file))
-        return real_open(file, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", recording)
+    at_the_command_line(monkeypatch, settings)
+    opened = record_opens(monkeypatch)
 
     assert backup([str(destination(tmp_path))]) == 2
 
@@ -114,7 +134,7 @@ def test_a_graph_or_journal_outside_the_data_directory_is_refused(tmp_path):
     outside.unlink()
     outside_journal = tmp_path / "outside.db"
     outside_journal.write_bytes(b"journal bytes")
-    settings = sources(data, journal_path=outside_journal)
+    settings = sources(tmp_path, journal_path=outside_journal)
     error = refused(settings, destination(tmp_path))
     assert error.code == "BACKUP_SOURCE_OUTSIDE"
 
@@ -242,7 +262,247 @@ def test_the_listing_holds_every_regular_file_by_relative_path_sorted(tmp_path):
     listing = list_sources(settings)
 
     assert listing == [
-        SourceFile("graph.rl", len(b"store bytes")),
-        SourceFile("ingest.db", len(b"journal bytes")),
+        SourceFile("graph.rl", len(GRAPH_BYTES)),
+        SourceFile("ingest.db", len(JOURNAL_BYTES)),
         SourceFile("sub/deep.txt", len(b"deep")),
     ]
+
+
+def snapshot(directory: Path) -> dict[str, str]:
+    """Every file's name with its digest, so the test sees the directory move."""
+    return {
+        str(entry.relative_to(directory)): hashlib.sha256(
+            entry.read_bytes()
+        ).hexdigest()
+        for entry in sorted(directory.rglob("*"))
+        if entry.is_file()
+    }
+
+
+def fake_writer(mutation):
+    """`list_sources` as a writer would meet it: the source moves just before the stability pass takes its listing again."""
+    real = copy_module.list_sources
+    calls = {"taken": 0}
+
+    def fake(settings):
+        calls["taken"] += 1
+        if calls["taken"] == 2:
+            mutation(settings.data_dir)
+        return real(settings)
+
+    return fake
+
+
+def partial_of(destination: Path) -> Path:
+    return destination.with_name(destination.name + ".partial")
+
+
+def test_a_writer_appending_between_the_passes_is_exit_1_with_the_serve_hint(
+    tmp_path, monkeypatch, capsys
+):
+    settings = sources(tmp_path)
+
+    def append(data):
+        with (data / "graph.rl").open("ab") as handle:
+            handle.write(b"appended while copied")
+
+    monkeypatch.setattr(copy_module, "list_sources", fake_writer(append))
+    at_the_command_line(monkeypatch, settings)
+
+    assert backup([str(destination(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert "moy-backup:" in err
+    assert "just serve" in err and "just ingest" in err
+    assert SENTINEL not in err
+    assert not partial_of(destination(tmp_path)).exists()
+
+
+def test_a_writer_adding_or_removing_a_file_between_the_listings_refuses(
+    tmp_path, monkeypatch
+):
+    settings = sources(tmp_path)
+
+    def add(data):
+        (data / "arrived.midway").write_bytes(b"new")
+
+    monkeypatch.setattr(copy_module, "list_sources", fake_writer(add))
+    error = refused(settings, destination(tmp_path))
+    assert error.code == "BACKUP_CHANGED"
+    assert not partial_of(destination(tmp_path)).exists()
+
+    (tmp_path / "data" / "arrived.midway").unlink()
+
+    def remove(data):
+        (data / "ingest.db").unlink()
+
+    monkeypatch.setattr(copy_module, "list_sources", fake_writer(remove))
+    error = refused(settings, destination(tmp_path))
+    assert error.code == "BACKUP_CHANGED"
+    assert not partial_of(destination(tmp_path)).exists()
+
+
+def test_the_copy_pass_makes_its_private_modes_reads_in_chunks_and_syncs(
+    tmp_path, monkeypatch, caplog, capsys
+):
+    settings = sources(tmp_path)
+    monkeypatch.setattr(copy_module, "CHUNK_BYTES", 2)
+
+    reads: list[int] = []
+    real_open = io.open
+    watched = settings.data_dir / "graph.rl"
+
+    class Recording:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def read(self, size=-1):
+            chunk = self._handle.read(size)
+            reads.append(len(chunk))
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exception):
+            return self._handle.__exit__(*exception)
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    def recording(file, mode="r", *args, **kwargs):
+        handle = real_open(file, mode, *args, **kwargs)
+        # os.fdopen also comes through here, with a descriptor, not a path.
+        if "r" in mode and isinstance(file, (str, Path)) and Path(file) == watched:
+            return Recording(handle)
+        return handle
+
+    # The snapshot goes first, while the recorder is not yet listening: its
+    # whole-file reads are not the chunked reads this test is about.
+    before = snapshot(settings.data_dir)
+    monkeypatch.setattr(io, "open", recording)
+    synced: list[int] = []
+    monkeypatch.setattr(
+        copy_module.os, "fsync", lambda descriptor: synced.append(descriptor)
+    )
+
+    # The verification passes, the manifest and the rename are the next task;
+    # this task's happy path ends at their seam, with the partial in place.
+    with pytest.raises(NotImplementedError):
+        make_backup(settings, destination(tmp_path))
+
+    partial = partial_of(destination(tmp_path))
+    assert partial.is_dir()
+    assert stat.S_IMODE(partial.stat().st_mode) == 0o700
+    assert stat.S_IMODE((partial / "graph.rl").stat().st_mode) == 0o600
+    assert (partial / "graph.rl").read_bytes() == GRAPH_BYTES
+    assert (partial / "ingest.db").read_bytes() == JOURNAL_BYTES
+    # The copy pass and the stability pass each read the watched file through,
+    # in chunks of two bytes; the last read of each pass through is the empty
+    # one at the file's end, and adds nothing to the sum.
+    assert reads
+    assert all(0 <= taken <= 2 for taken in reads)
+    assert sum(reads) == 2 * len(GRAPH_BYTES)
+    assert len(synced) == 2
+    assert not destination(tmp_path).exists()
+    assert snapshot(settings.data_dir) == before
+    assert SENTINEL not in capsys.readouterr().out
+    assert SENTINEL not in caplog.text
+
+
+def test_a_nested_file_lands_with_its_directories_in_the_private_modes(tmp_path):
+    settings = sources(tmp_path)
+    (settings.data_dir / "sub" / "deep").mkdir(parents=True)
+    (settings.data_dir / "sub" / "deep" / "note.txt").write_bytes(b"note")
+
+    with pytest.raises(NotImplementedError):
+        make_backup(settings, destination(tmp_path))
+
+    partial = partial_of(destination(tmp_path))
+    assert stat.S_IMODE((partial / "sub").stat().st_mode) == 0o700
+    assert stat.S_IMODE((partial / "sub" / "deep").stat().st_mode) == 0o700
+    assert stat.S_IMODE((partial / "sub" / "deep" / "note.txt").stat().st_mode) == 0o600
+
+
+def test_a_copied_file_that_no_longer_holds_the_bytes_is_refused(
+    tmp_path, monkeypatch, capsys
+):
+    settings = sources(tmp_path)
+    real_file_digest = hashlib.file_digest
+    reads = {"taken": 0}
+
+    class WrongDigest:
+        # file_digest hands back a hash object; this one hands back the wrong hex.
+        def hexdigest(self):
+            return "0" * 64
+
+    def fake_file_digest(handle, algorithm):
+        reads["taken"] += 1
+        # The read-back hashes every file again; the first one comes back wrong,
+        # as it would after a write that dropped a chunk.
+        if reads["taken"] == 1:
+            return WrongDigest()
+        return real_file_digest(handle, algorithm)
+
+    monkeypatch.setattr(
+        copy_module.hashlib, "file_digest", fake_file_digest, raising=True
+    )
+    at_the_command_line(monkeypatch, settings)
+
+    assert backup([str(destination(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert "A copied file no longer holds the bytes that were copied" in err
+    assert SENTINEL not in err
+    assert not partial_of(destination(tmp_path)).exists()
+
+
+def test_the_source_is_never_written_even_when_the_copy_refuses(tmp_path, monkeypatch):
+    settings = sources(tmp_path)
+    real = copy_module.list_sources
+    state = {"calls": 0, "after_writer": None}
+
+    def writer(settings_):
+        state["calls"] += 1
+        if state["calls"] == 2:
+            with (settings_.data_dir / "graph.rl").open("ab") as handle:
+                handle.write(b"appended while copied")
+            listing = real(settings_)
+            # The writer's own append is the race; this is what the directory
+            # looked like when the run went on from it.
+            state["after_writer"] = snapshot(settings_.data_dir)
+            return listing
+        return real(settings_)
+
+    monkeypatch.setattr(copy_module, "list_sources", writer)
+
+    error = refused(settings, destination(tmp_path))
+
+    assert error.code == "BACKUP_CHANGED"
+    assert state["after_writer"] is not None
+    assert snapshot(settings.data_dir) == state["after_writer"]
+
+
+def test_a_partial_that_cannot_be_removed_prints_its_path_and_stays(
+    tmp_path, monkeypatch, capsys
+):
+    settings = sources(tmp_path)
+
+    def append(data):
+        with (data / "graph.rl").open("ab") as handle:
+            handle.write(b"appended while copied")
+
+    def refuse_removal(path, *args, **kwargs):
+        raise OSError("disk insists")
+
+    monkeypatch.setattr(copy_module, "list_sources", fake_writer(append))
+    monkeypatch.setattr(copy_module.shutil, "rmtree", refuse_removal)
+    at_the_command_line(monkeypatch, settings)
+
+    assert backup([str(destination(tmp_path))]) == 1
+
+    err = capsys.readouterr().err
+    assert str(partial_of(destination(tmp_path))) in err
+    assert SENTINEL not in err
+    # What could not be removed is left where it was, for the owner's hand.
+    assert partial_of(destination(tmp_path)).exists()

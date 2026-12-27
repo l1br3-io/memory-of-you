@@ -7,7 +7,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from memory_of_you.backup.copy import make_backup
+from memory_of_you.backup.copy import BEGAN, make_backup
 from memory_of_you.errors import MoyError
 from memory_of_you.guard import prepare_process
 from memory_of_you.ingest import IngestSettings
@@ -30,7 +30,8 @@ def backup(argv: Sequence[str] | None = None) -> int:
         prepare_process(settings)
         make_backup(settings, arguments.destination)
     except MoyError as error:
-        return _refuse(error.message, error.hint)
+        exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
+        return _refuse(error.message, error.hint, exit_code)
     return MADE
 
 
@@ -53,12 +54,12 @@ def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _refuse(message: str, hint: str) -> int:
-    """Say on stderr why a backup could not begin, and return its exit code."""
+def _refuse(message: str, hint: str, exit_code: int = COULD_NOT_START) -> int:
+    """Say on stderr why a backup did not go on, and return its exit code."""
     print(f"moy-backup: {message}", file=sys.stderr)
     if hint:
         print(f"Hint: {hint}", file=sys.stderr)
-    return COULD_NOT_START
+    return exit_code
 
 
 def _refused(error: ValidationError) -> str:
