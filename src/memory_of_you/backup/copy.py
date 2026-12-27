@@ -1,62 +1,67 @@
-"""The sources and the destination of a backup: what must not be backed up is refused before anything is read, and a refusal leaves nothing behind."""
+"""A backup: the sources and the destination are refused before anything is read, the copy is read again and read back, and the engine and the journal verify it before it is named."""
 
 import hashlib
 import os
 import shutil
+import sys
 from pathlib import Path
-from typing import NamedTuple
 
-from memory_of_you.errors import MoyError
+from memory_of_you.backup.manifest import (
+    CHANGED,
+    DESTINATION,
+    IO,
+    MANIFEST_NAME,
+    NO_SPACE,
+    NOTHING_TO_COPY,
+    PARTIAL_SUFFIX,
+    SOURCE_OUTSIDE,
+    UNSAFE_ENTRY,
+    VERIFY_FAILED,
+    BackupError,
+    BackupReport,
+    SourceFile,
+    write_manifest,
+)
+from memory_of_you.backup.verify import engine_pass, journal_pass
 from memory_of_you.ingest import IngestSettings
 
-BACKUP_FORMAT = 1
-MANIFEST_NAME = "manifest.json"
-PARTIAL_SUFFIX = ".partial"
 EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
 CHUNK_BYTES = 1 << 20
 SPACE_MARGIN_BYTES = 1 << 20
 
-# The codes of the Contract. NOTHING_TO_COPY, SOURCE_OUTSIDE, UNSAFE_ENTRY,
-# DESTINATION and NO_SPACE refuse before the run begins; the rest are a run
-# that began and refused its own result, and leave nothing behind.
-NOTHING_TO_COPY = "BACKUP_NOTHING_TO_COPY"
-SOURCE_OUTSIDE = "BACKUP_SOURCE_OUTSIDE"
-UNSAFE_ENTRY = "BACKUP_UNSAFE_ENTRY"
-DESTINATION = "BACKUP_DESTINATION"
-NO_SPACE = "BACKUP_NO_SPACE"
-CHANGED = "BACKUP_CHANGED"
-VERIFY_FAILED = "BACKUP_VERIFY_FAILED"
-IO = "BACKUP_IO"
-BEGAN = (CHANGED, VERIFY_FAILED, IO)
-
 _STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
 
 
-class BackupError(MoyError):
-    """A refusal or a failure of the backup: a stable code, a safe message, a hint."""
+def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
+    """Check the sources and the destination first, then copy, and name the copy a backup only after every pass has verified it.
 
-
-class SourceFile(NamedTuple):
-    """One regular file of the listing: its path relative to the data directory, and its size."""
-
-    path: str
-    bytes: int
-
-
-def make_backup(settings: IngestSettings, destination: Path) -> None:
-    """Check the sources and the destination first, then copy, and refuse a copy that does not read back the same.
-
-    The engine pass, the journal pass, the manifest and the rename are the next
-    task; a run that passes every pass of this one reaches only their seam.
+    A copy that any pass refuses is removed, and nothing that existed before
+    the run is written or removed.
     """
     listing = list_sources(settings)
     _destination(settings, destination)
     _space(destination, listing)
+    destination = destination.resolve()
     partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
+    graph_relative = _relative(settings, settings.graph_file)
+    journal_relative = _relative(settings, settings.journal_file)
+    if not any(entry.path == journal_relative for entry in listing):
+        journal_relative = None
     try:
         digests = _copy_pass(partial, settings, listing)
         _stability(settings, listing, digests)
+        episodes = engine_pass(partial, listing, graph_relative)
+        journal_pass(partial, listing, journal_relative)
         _read_back(partial, listing, digests)
+        report = write_manifest(
+            partial,
+            destination,
+            listing,
+            digests,
+            episodes,
+            graph_relative,
+            journal_relative,
+        )
     except (BackupError, OSError) as failure:
         _remove_partial(partial)
         if isinstance(failure, OSError):
@@ -64,7 +69,13 @@ def make_backup(settings: IngestSettings, destination: Path) -> None:
                 IO, "A file could not be copied", "Run the backup again"
             ) from None
         raise
-    raise NotImplementedError("the verification passes are the next task")
+    _warn_modes(destination)
+    return report
+
+
+def _relative(settings: IngestSettings, file: Path) -> str:
+    """A source file's path relative to the data directory, which the checks have already proven."""
+    return file.resolve().relative_to(settings.data_dir.resolve()).as_posix()
 
 
 def list_sources(settings: IngestSettings) -> list[SourceFile]:
@@ -286,3 +297,12 @@ def _remove_partial(partial: Path) -> None:
             f"The partial directory {partial} could not be removed",
             "Remove it by hand, then run the backup again",
         ) from None
+
+
+def _warn_modes(destination: Path) -> None:
+    """One warning when the filesystem did not keep what was made private."""
+    if destination.stat().st_mode & 0o077:
+        print(
+            f"Warning: the filesystem does not keep the private modes at {destination}, and the backup holds the whole graph",
+            file=sys.stderr,
+        )

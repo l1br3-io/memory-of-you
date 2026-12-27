@@ -7,7 +7,8 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from memory_of_you.backup.copy import BEGAN, make_backup
+from memory_of_you.backup.copy import make_backup
+from memory_of_you.backup.manifest import BEGAN
 from memory_of_you.errors import MoyError
 from memory_of_you.guard import prepare_process
 from memory_of_you.ingest import IngestSettings
@@ -28,11 +29,28 @@ def backup(argv: Sequence[str] | None = None) -> int:
         )
     try:
         prepare_process(settings)
-        make_backup(settings, arguments.destination)
+        report = make_backup(settings, arguments.destination)
     except MoyError as error:
         exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
         return _refuse(error.message, error.hint, exit_code)
+    print(_report(report))
     return MADE
+
+
+def _report(report) -> str:
+    """What a made backup prints: the counts and the size, and the one path the owner gave, resolved."""
+    return (
+        f"Backup made: {report.files} files, {report.episodes} episodes, "
+        f"{_size(report.bytes)} in {report.destination}"
+    )
+
+
+def _size(total: int) -> str:
+    """A size for the report: MiB with one decimal, GiB from 1024 MiB."""
+    mib = total / (1 << 20)
+    if mib >= 1024:
+        return f"{mib / 1024:.1f} GiB"
+    return f"{mib:.1f} MiB"
 
 
 def restore(argv: Sequence[str] | None = None) -> int:

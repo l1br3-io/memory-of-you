@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import socket
+import sqlite3
 import stat
 from collections import namedtuple
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from memory_of_you.backup import copy as copy_module
+from memory_of_you.backup import verify as verify_module
 from memory_of_you.backup.cli import backup
 from memory_of_you.backup.copy import (
     SPACE_MARGIN_BYTES,
@@ -25,15 +27,27 @@ from memory_of_you.ingest import IngestSettings
 # stdout, stderr or the captured log in any test of this area may hold it.
 SENTINEL = "sentinel-personal-4b2d"
 GRAPH_BYTES = b"store bytes: " + SENTINEL.encode()
-JOURNAL_BYTES = b"journal row: " + SENTINEL.encode()
 
 
 def sources(tmp_path: Path, **overrides) -> IngestSettings:
-    """A data directory a backup would accept, at `tmp_path/data`: the destination the tests aim at stays beside it, never inside it."""
+    """A data directory a backup would accept, at `tmp_path/data`: the destination the tests aim at stays beside it, never inside it.
+
+    The graph is a fake file; the journal is a real SQLite database, whose one
+    row holds the sentinel.
+    """
     data = tmp_path / "data"
     data.mkdir(parents=True, exist_ok=True)
     (data / "graph.rl").write_bytes(GRAPH_BYTES)
-    (data / "ingest.db").write_bytes(JOURNAL_BYTES)
+    if not (data / "ingest.db").exists():
+        journal = sqlite3.connect(data / "ingest.db")
+        try:
+            journal.execute(
+                "CREATE TABLE progress (chat_id TEXT PRIMARY KEY, row TEXT)"
+            )
+            journal.execute("INSERT INTO progress VALUES ('c1', ?)", (SENTINEL,))
+            journal.commit()
+        finally:
+            journal.close()
     return IngestSettings(data_dir=data, **overrides)
 
 
@@ -263,7 +277,7 @@ def test_the_listing_holds_every_regular_file_by_relative_path_sorted(tmp_path):
 
     assert listing == [
         SourceFile("graph.rl", len(GRAPH_BYTES)),
-        SourceFile("ingest.db", len(JOURNAL_BYTES)),
+        SourceFile("ingest.db", (settings.data_dir / "ingest.db").stat().st_size),
         SourceFile("sub/deep.txt", len(b"deep")),
     ]
 
@@ -342,11 +356,25 @@ def test_a_writer_adding_or_removing_a_file_between_the_listings_refuses(
     assert not partial_of(destination(tmp_path)).exists()
 
 
+def stub_engine(monkeypatch) -> None:
+    """An engine that counts nothing and closes: the copy-pass tests' graph is plain bytes."""
+
+    class Stub:
+        def execute(self, query):
+            return iter([{"count(n)": 0}])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(verify_module.relate, "connect", lambda *args, **kwargs: Stub())
+
+
 def test_the_copy_pass_makes_its_private_modes_reads_in_chunks_and_syncs(
     tmp_path, monkeypatch, caplog, capsys
 ):
     settings = sources(tmp_path)
     monkeypatch.setattr(copy_module, "CHUNK_BYTES", 2)
+    stub_engine(monkeypatch)
 
     reads: list[int] = []
     real_open = io.open
@@ -386,48 +414,51 @@ def test_the_copy_pass_makes_its_private_modes_reads_in_chunks_and_syncs(
         copy_module.os, "fsync", lambda descriptor: synced.append(descriptor)
     )
 
-    # The verification passes, the manifest and the rename are the next task;
-    # this task's happy path ends at their seam, with the partial in place.
-    with pytest.raises(NotImplementedError):
-        make_backup(settings, destination(tmp_path))
+    make_backup(settings, destination(tmp_path))
 
-    partial = partial_of(destination(tmp_path))
-    assert partial.is_dir()
-    assert stat.S_IMODE(partial.stat().st_mode) == 0o700
-    assert stat.S_IMODE((partial / "graph.rl").stat().st_mode) == 0o600
-    assert (partial / "graph.rl").read_bytes() == GRAPH_BYTES
-    assert (partial / "ingest.db").read_bytes() == JOURNAL_BYTES
+    made = destination(tmp_path)
+    assert made.is_dir()
+    assert stat.S_IMODE(made.stat().st_mode) == 0o700
+    assert stat.S_IMODE((made / "graph.rl").stat().st_mode) == 0o600
+    assert (made / "graph.rl").read_bytes() == GRAPH_BYTES
+    assert (made / "ingest.db").read_bytes() == (
+        settings.data_dir / "ingest.db"
+    ).read_bytes()
     # The copy pass and the stability pass each read the watched file through,
     # in chunks of two bytes; the last read of each pass through is the empty
     # one at the file's end, and adds nothing to the sum.
     assert reads
     assert all(0 <= taken <= 2 for taken in reads)
     assert sum(reads) == 2 * len(GRAPH_BYTES)
-    assert len(synced) == 2
-    assert not destination(tmp_path).exists()
+    # Two copied files, and the manifest that Task 4 writes last, are each synced.
+    assert len(synced) == 3
+    assert not partial_of(destination(tmp_path)).exists()
     assert snapshot(settings.data_dir) == before
     assert SENTINEL not in capsys.readouterr().out
     assert SENTINEL not in caplog.text
 
 
-def test_a_nested_file_lands_with_its_directories_in_the_private_modes(tmp_path):
+def test_a_nested_file_lands_with_its_directories_in_the_private_modes(
+    tmp_path, monkeypatch
+):
     settings = sources(tmp_path)
     (settings.data_dir / "sub" / "deep").mkdir(parents=True)
     (settings.data_dir / "sub" / "deep" / "note.txt").write_bytes(b"note")
+    stub_engine(monkeypatch)
 
-    with pytest.raises(NotImplementedError):
-        make_backup(settings, destination(tmp_path))
+    make_backup(settings, destination(tmp_path))
 
-    partial = partial_of(destination(tmp_path))
-    assert stat.S_IMODE((partial / "sub").stat().st_mode) == 0o700
-    assert stat.S_IMODE((partial / "sub" / "deep").stat().st_mode) == 0o700
-    assert stat.S_IMODE((partial / "sub" / "deep" / "note.txt").stat().st_mode) == 0o600
+    made = destination(tmp_path)
+    assert stat.S_IMODE((made / "sub").stat().st_mode) == 0o700
+    assert stat.S_IMODE((made / "sub" / "deep").stat().st_mode) == 0o700
+    assert stat.S_IMODE((made / "sub" / "deep" / "note.txt").stat().st_mode) == 0o600
 
 
 def test_a_copied_file_that_no_longer_holds_the_bytes_is_refused(
     tmp_path, monkeypatch, capsys
 ):
     settings = sources(tmp_path)
+    stub_engine(monkeypatch)
     real_file_digest = hashlib.file_digest
     reads = {"taken": 0}
 

@@ -1,0 +1,98 @@
+"""The engine and the journal verify the copy: the store is opened read-only and counted, the journal answers `ok` to SQLite's own check, both on copies alone."""
+
+import shutil
+import sqlite3
+from pathlib import Path
+
+import relate
+
+from memory_of_you.backup.manifest import (
+    CHECK_DIRECTORY,
+    VERIFY_FAILED,
+    BackupError,
+    SourceFile,
+)
+
+
+def engine_pass(partial: Path, listing: list[SourceFile], graph_relative: str) -> int:
+    """The engine opens the graph copy read-only in the default namespace, counts the episodes, and the copy is left as it was found.
+
+    Only the error's class name is said when the copy cannot be opened. A file
+    that vanished from the copy refuses it; a file the engine added during this
+    pass is removed, since it is bookkeeping the engine made from the copy.
+    """
+    try:
+        connection = relate.connect(str(partial / graph_relative), read_only=True)
+    except relate.OperationalError as error:
+        raise BackupError(
+            VERIFY_FAILED,
+            f"The graph copy could not be opened ({type(error).__name__})",
+            "Run the backup again",
+        ) from None
+    try:
+        counted = list(connection.execute("MATCH (n:Episodic) RETURN count(n)"))
+    finally:
+        connection.close()
+    if len(counted) != 1:
+        raise BackupError(
+            VERIFY_FAILED,
+            "The graph copy answered more than one count",
+            "Run the backup again",
+        )
+    for entry in listing:
+        if not (partial / entry.path).is_file():
+            raise BackupError(
+                VERIFY_FAILED,
+                f"{entry.path} is gone from the copy",
+                "Run the backup again",
+            )
+    for path in sorted(partial.rglob("*")):
+        relative = path.relative_to(partial).as_posix()
+        if path.is_file() and relative not in {entry.path for entry in listing}:
+            path.unlink()
+    return counted[0]["count(n)"]
+
+
+def journal_pass(
+    partial: Path, listing: list[SourceFile], journal_relative: str | None
+) -> None:
+    """A copy of the journal copy, beside its `-wal` and `-shm` siblings when they travelled, answers exactly one row holding `ok`.
+
+    The check runs in `.check` inside the partial directory, which is removed
+    after; the backup's own copies are never opened by SQLite.
+    """
+    if journal_relative is None:
+        return
+    check = partial / CHECK_DIRECTORY
+    check.mkdir(mode=0o700)
+    try:
+        for name in (
+            journal_relative,
+            f"{journal_relative}-wal",
+            f"{journal_relative}-shm",
+        ):
+            if not any(entry.path == name for entry in listing):
+                continue
+            target = check / name
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.copyfile(partial / name, target)
+        try:
+            connection = sqlite3.connect(check / journal_relative)
+            try:
+                rows = list(connection.execute("PRAGMA integrity_check"))
+            finally:
+                connection.close()
+        except sqlite3.Error:
+            raise BackupError(
+                VERIFY_FAILED,
+                "The journal copy does not pass SQLite's integrity check",
+                "Run the backup again",
+            ) from None
+    finally:
+        shutil.rmtree(check, ignore_errors=True)
+    if rows != [("ok",)]:
+        raise BackupError(
+            VERIFY_FAILED,
+            "The journal copy does not pass SQLite's integrity check",
+            "Run the backup again",
+        )
