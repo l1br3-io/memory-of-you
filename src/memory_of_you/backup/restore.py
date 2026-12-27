@@ -26,7 +26,11 @@ from memory_of_you.backup.manifest import (
     refusal_of,
     writing,
 )
-from memory_of_you.backup.verify import engine_pass, journal_pass
+from memory_of_you.backup.verify import (
+    engine_pass,
+    journal_pass,
+    second_copy_bytes,
+)
 from memory_of_you.ingest import IngestSettings
 
 
@@ -67,7 +71,7 @@ def restore_backup(
         doing = "checking the destination"
         _destination(settings, into)
         doing = "counting the free space at the destination"
-        _space(into, manifest)
+        _space(into, manifest, files)
         _versions_line(manifest)
         into = into.resolve()
         partial = into.with_name(into.name + PARTIAL_SUFFIX)
@@ -150,9 +154,13 @@ def _destination(settings: IngestSettings, into: Path) -> None:
                 )
 
 
-def _space(into: Path, manifest: dict) -> None:
-    """The manifest's total plus the margin must fit at the destination's parent."""
-    required = sum(entry["bytes"] for entry in manifest["files"]) + SPACE_MARGIN_BYTES
+def _space(into: Path, manifest: dict, files: list) -> None:
+    """The manifest's total, the journal's second copy and the margin must fit at the destination's parent."""
+    required = (
+        sum(entry["bytes"] for entry in manifest["files"])
+        + second_copy_bytes(files, manifest["journal"])
+        + SPACE_MARGIN_BYTES
+    )
     free = shutil.disk_usage(into.parent).free
     if free < required:
         raise BackupError(

@@ -26,7 +26,11 @@ from memory_of_you.backup.manifest import (
     refusal_of,
     write_manifest,
 )
-from memory_of_you.backup.verify import engine_pass, journal_pass
+from memory_of_you.backup.verify import (
+    engine_pass,
+    journal_pass,
+    second_copy_bytes,
+)
 from memory_of_you.ingest import IngestSettings
 
 EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
@@ -44,16 +48,16 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
     doing = "listing the sources"
     try:
         listing = list_sources(settings)
-        doing = "checking the destination"
-        _destination(settings, destination)
-        doing = "counting the free space at the destination"
-        _space(destination, listing)
-        destination = destination.resolve()
-        partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
         graph_relative = _relative(settings, settings.graph_file)
         journal_relative = _relative(settings, settings.journal_file)
         if not any(entry.path == journal_relative for entry in listing):
             journal_relative = None
+        doing = "checking the destination"
+        _destination(settings, destination)
+        doing = "counting the free space at the destination"
+        _space(destination, listing, journal_relative)
+        destination = destination.resolve()
+        partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
         doing = "making the partial directory"
         try:
             partial.mkdir(mode=0o700)
@@ -224,9 +228,15 @@ def _destination(settings: IngestSettings, destination: Path) -> None:
         )
 
 
-def _space(destination: Path, listing: list[SourceFile]) -> None:
-    """The listing's total plus the margin must fit at the destination's parent."""
-    required = sum(entry.bytes for entry in listing) + SPACE_MARGIN_BYTES
+def _space(
+    destination: Path, listing: list[SourceFile], journal_relative: str | None
+) -> None:
+    """The listing's total, the journal's second copy and the margin must fit at the destination's parent."""
+    required = (
+        sum(entry.bytes for entry in listing)
+        + second_copy_bytes(listing, journal_relative)
+        + SPACE_MARGIN_BYTES
+    )
     free = shutil.disk_usage(destination.parent).free
     if free < required:
         raise BackupError(

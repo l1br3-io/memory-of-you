@@ -70,6 +70,19 @@ def engine_pass(
     return counted[0]["episodes"]
 
 
+def _second_copy_names(journal_relative: str) -> tuple[str, str, str]:
+    """The journal, and the siblings that travel with it when they are in the listing."""
+    return (journal_relative, f"{journal_relative}-wal", f"{journal_relative}-shm")
+
+
+def second_copy_bytes(listing: list, journal_relative: str | None) -> int:
+    """The bytes the journal pass copies a second time, so that the space count asks for them too."""
+    if journal_relative is None:
+        return 0
+    names = _second_copy_names(journal_relative)
+    return sum(entry.bytes for entry in listing if entry.path in names)
+
+
 def journal_pass(
     partial: Path,
     listing: list[SourceFile],
@@ -88,11 +101,7 @@ def journal_pass(
         return
     check = Path(tempfile.mkdtemp(prefix=CHECK_PREFIX, dir=partial))
     try:
-        for name in (
-            journal_relative,
-            f"{journal_relative}-wal",
-            f"{journal_relative}-shm",
-        ):
+        for name in _second_copy_names(journal_relative):
             if not any(entry.path == name for entry in listing):
                 continue
             target = check / name

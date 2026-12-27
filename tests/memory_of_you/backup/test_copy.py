@@ -3,10 +3,12 @@
 import hashlib
 import io
 import os
+import shutil
 import socket
 import sqlite3
 import stat
 from collections import namedtuple
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -235,28 +237,100 @@ def test_a_leftover_partial_directory_is_refused_and_untouched(tmp_path):
     assert (partial / "kept").read_bytes() == b"from an earlier run"
 
 
-def test_space_below_the_listing_plus_the_margin_is_refused_with_both_numbers(
-    tmp_path, monkeypatch
-):
-    settings = sources(tmp_path)
-    listing = list_sources(settings)
-    required = sum(entry.bytes for entry in listing) + SPACE_MARGIN_BYTES
+def second_copy_of(listing) -> int:
+    """The bytes of the journal, and of the `-wal` and `-shm` siblings that travelled with it."""
+    names = {"ingest.db", "ingest.db-wal", "ingest.db-shm"}
+    return sum(entry.bytes for entry in listing if entry.path in names)
 
+
+def hold_a_wal_journal_open(data: Path) -> Callable[[], None]:
+    """Put the journal in WAL mode with one committed write, and keep two connections open, so its `-wal` and `-shm` are files of the listing until the returned function is called."""
+    path = data / "ingest.db"
+    writer = sqlite3.connect(path, timeout=1)
+    writer.execute("PRAGMA journal_mode = WAL")
+    writer.execute("INSERT INTO progress VALUES ('c2', 43)")
+    writer.commit()
+    holder = sqlite3.connect(path, timeout=1)
+    holder.execute("SELECT 1").fetchone()
+
+    def release() -> None:
+        writer.close()
+        holder.close()
+
+    return release
+
+
+def a_free_space_of(monkeypatch, free: dict) -> None:
+    """What `shutil.disk_usage` answers wherever it is asked: the count in `free["bytes"]`, which a test may move between two runs."""
     usage = namedtuple("usage", "total used free")
 
-    def fake_disk_usage(path):
-        return usage(total=10**9, used=0, free=required - 1)
+    def disk_usage(path):
+        return usage(total=10**9, used=0, free=free["bytes"])
 
-    monkeypatch.setattr("memory_of_you.backup.copy.shutil.disk_usage", fake_disk_usage)
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+
+
+@pytest.mark.parametrize(
+    "live_wal", [False, True], ids=["journal", "journal-and-siblings"]
+)
+def test_space_below_the_listing_the_journal_s_second_copy_and_the_margin_is_refused_with_both_numbers(
+    tmp_path, monkeypatch, live_wal
+):
+    """The first test of the area (P6a): the journal pass copies the journal a second time, and the count did not know it."""
+    settings = sources(tmp_path)
+    release = hold_a_wal_journal_open(settings.data_dir) if live_wal else lambda: None
+    stub_engine(monkeypatch)
+    listing = list_sources(settings)
+    second = second_copy_of(listing)
+    assert second > 0
+    assert ("ingest.db-wal" in {entry.path for entry in listing}) is live_wal
+    required = sum(entry.bytes for entry in listing) + second + SPACE_MARGIN_BYTES
+    free = {"bytes": required - 1}
+    a_free_space_of(monkeypatch, free)
+    try:
+        error = refused(settings, destination(tmp_path))
+
+        assert error.code == "BACKUP_NO_SPACE"
+        assert error.began is False
+        # Both numbers travel in the refusal's message, and the first is the
+        # new count: the listing, with the journal counted twice. The envelope
+        # that prints it on stderr is the command line's, proven in test_cli.py.
+        assert (
+            error.message
+            == f"The destination needs {required} bytes free, and {required - 1} are"
+        )
+        assert not destination(tmp_path).exists()
+
+        # With exactly that much room, the backup is made.
+        free["bytes"] = required
+        make_backup(settings, destination(tmp_path))
+        assert (destination(tmp_path) / "manifest.json").is_file()
+    finally:
+        release()
+
+
+def test_a_backup_without_a_journal_asks_for_the_listing_and_the_margin_alone(
+    tmp_path, monkeypatch
+):
+    """As before the amendment: with no journal in the listing there is no second copy to count."""
+    settings = sources(tmp_path, journal_path=tmp_path / "data" / "absent.db")
+    stub_engine(monkeypatch)
+    listing = list_sources(settings)
+    required = sum(entry.bytes for entry in listing) + SPACE_MARGIN_BYTES
+    free = {"bytes": required - 1}
+    a_free_space_of(monkeypatch, free)
 
     error = refused(settings, destination(tmp_path))
 
     assert error.code == "BACKUP_NO_SPACE"
-    # Both numbers travel in the refusal's message; the envelope that prints it
-    # on stderr is the command line's, proven in test_cli.py.
-    assert str(required) in error.message
-    assert str(required - 1) in error.message
-    assert not destination(tmp_path).exists()
+    assert (
+        error.message
+        == f"The destination needs {required} bytes free, and {required - 1} are"
+    )
+
+    free["bytes"] = required
+    make_backup(settings, destination(tmp_path))
+    assert (destination(tmp_path) / "manifest.json").is_file()
 
 
 def test_api_token_at_the_top_is_not_in_the_listing(tmp_path):

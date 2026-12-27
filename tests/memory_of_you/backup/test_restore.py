@@ -4,7 +4,6 @@ import json
 import shutil
 import sqlite3
 import stat
-from collections import namedtuple
 from pathlib import Path
 
 import pytest
@@ -12,10 +11,16 @@ import relate
 
 from memory_of_you.backup import verify as verify_module
 from memory_of_you.backup.cli import restore
+from memory_of_you.backup.copy import make_backup
 from memory_of_you.backup.manifest import SPACE_MARGIN_BYTES, BackupError
 from memory_of_you.backup.restore import restore_backup
 from memory_of_you.ingest import IngestSettings
+from tests.memory_of_you.backup.test_copy import (
+    a_free_space_of,
+    hold_a_wal_journal_open,
+)
 from tests.memory_of_you.backup.test_manifest import a_backup
+from tests.memory_of_you.backup.test_verify import real_sources
 
 
 def into(tmp_path: Path) -> Path:
@@ -90,27 +95,52 @@ def test_a_restore_into_the_data_directory_with_a_source_outside_is_refused(
     assert not (tmp_path / "data").exists()
 
 
-def test_space_below_the_manifest_total_plus_the_margin_is_refused(
-    tmp_path, monkeypatch
+def second_copy_of(manifest: dict) -> int:
+    """The bytes of the manifest's journal, and of the `-wal` and `-shm` siblings it travelled with."""
+    journal = manifest["journal"]
+    names = {journal, f"{journal}-wal", f"{journal}-shm"}
+    return sum(row["bytes"] for row in manifest["files"] if row["path"] in names)
+
+
+@pytest.mark.parametrize(
+    "live_wal", [False, True], ids=["journal", "journal-and-siblings"]
+)
+def test_space_below_the_manifest_total_the_journal_s_second_copy_and_the_margin_is_refused(
+    tmp_path, monkeypatch, live_wal
 ):
-    backup, manifest = a_backup(tmp_path)
-    required = sum(entry["bytes"] for entry in manifest["files"]) + SPACE_MARGIN_BYTES
-    usage = namedtuple("usage", "total used free")
-
-    def fake_disk_usage(path):
-        return usage(total=10**9, used=0, free=required - 1)
-
-    monkeypatch.setattr(
-        "memory_of_you.backup.restore.shutil.disk_usage", fake_disk_usage
+    """Amendment A4 on the restore: the journal pass copies the journal a second time here too, and the count did not know it."""
+    settings = real_sources(tmp_path)
+    release = hold_a_wal_journal_open(settings.data_dir) if live_wal else lambda: None
+    made = tmp_path / "backup"
+    try:
+        make_backup(settings, made)
+    finally:
+        release()
+    manifest = json.loads((made / "manifest.json").read_text(encoding="utf-8"))
+    second = second_copy_of(manifest)
+    assert second > 0
+    assert ("ingest.db-wal" in {row["path"] for row in manifest["files"]}) is live_wal
+    required = (
+        sum(row["bytes"] for row in manifest["files"]) + second + SPACE_MARGIN_BYTES
     )
-    settings = IngestSettings(data_dir=tmp_path / "data")
+    free = {"bytes": required - 1}
+    a_free_space_of(monkeypatch, free)
 
-    error = refused(settings, backup, into(tmp_path))
+    error = refused(settings, made, into(tmp_path))
 
     assert error.code == "RESTORE_NO_SPACE"
-    assert str(required) in error.message
-    assert str(required - 1) in error.message
+    assert error.began is False
+    assert (
+        error.message
+        == f"The destination needs {required} bytes free, and {required - 1} are"
+    )
     assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+    # With exactly that much room, the restore is made.
+    free["bytes"] = required
+    restore_backup(settings, made, into(tmp_path))
+    assert (into(tmp_path) / "graph.rl").is_file()
 
 
 def test_no_arguments_and_a_missing_backup_argument_exit_2(capsys):
