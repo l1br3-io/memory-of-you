@@ -17,7 +17,9 @@ from memory_of_you.errors import MoyError
 BACKUP_FORMAT = 1
 MANIFEST_NAME = "manifest.json"
 PARTIAL_SUFFIX = ".partial"
-CHECK_DIRECTORY = ".check"  # inside the partial directory, removed after
+CHECK_PREFIX = (
+    ".check-"  # the journal check's directory: this and the characters the run draws
+)
 CHUNK_BYTES = 1 << 20
 SPACE_MARGIN_BYTES = 1 << 20
 VERSION_NAMES = ("memory-of-you", "relate-db", "graphiti-core", "python")

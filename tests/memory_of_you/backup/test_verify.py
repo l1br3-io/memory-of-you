@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 from pathlib import Path
 from platform import python_version
 
@@ -12,6 +13,7 @@ import pytest
 import relate
 
 from memory_of_you.backup import copy as copy_module
+from memory_of_you.backup import manifest as manifest_module
 from memory_of_you.backup import verify as verify_module
 from memory_of_you.backup.cli import backup
 from memory_of_you.backup.copy import make_backup
@@ -196,7 +198,7 @@ def test_a_backup_of_a_real_store_and_journal_is_made_and_named(
         source = (settings.data_dir / entry["path"]).read_bytes()
         assert entry["bytes"] == len(source)
         assert entry["sha256"] == hashlib.sha256(source).hexdigest()
-    assert not (made / ".check").exists()
+    assert not drawn_check_directories(made)
 
     captured = capsys.readouterr()
     assert captured.out == (f"Backup made: 2 files, 3 episodes, 0.0 MiB in {made}\n")
@@ -304,7 +306,7 @@ def test_a_journal_whose_copy_fails_the_check_is_exit_1(tmp_path, monkeypatch, c
 
     def corrupts(source, target):
         real_copyfile(source, target)
-        if ".check" in Path(target).parts:
+        if any(part.startswith(".check-") for part in Path(target).parts):
             with open(target, "r+b") as handle:
                 handle.write(b"not a database")
 
@@ -334,6 +336,68 @@ def test_a_live_wal_journal_travels_with_its_siblings(tmp_path, monkeypatch):
     paths = [entry["path"] for entry in manifest_of(destination(tmp_path))["files"]]
     assert "ingest.db-wal" in paths
     assert "ingest.db-shm" in paths
+
+
+def drawn_check_directories(made: Path) -> list[str]:
+    """Every entry of a made backup whose name is the journal check's to draw (`.check-` and what `tempfile.mkdtemp` adds); there must be none."""
+    return [
+        str(entry.relative_to(made))
+        for entry in made.rglob("*")
+        if entry.name.startswith(".check-")
+    ]
+
+
+def test_an_entry_named_check_at_the_top_of_the_data_directory_is_backed_up(
+    tmp_path, monkeypatch
+):
+    """The first test of the area (P3): a file, then a directory, under the name the journal pass used to make for itself inside the copy."""
+    settings = real_sources(tmp_path)
+    (settings.data_dir / ".check").write_bytes(b"mine, not the run's")
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 0
+
+    made = destination(tmp_path)
+    assert ".check" in [entry["path"] for entry in manifest_of(made)["files"]]
+    assert (made / ".check").read_bytes() == b"mine, not the run's"
+
+    (settings.data_dir / ".check").unlink()
+    (settings.data_dir / ".check").mkdir()
+    (settings.data_dir / ".check" / "note.txt").write_bytes(b"mine too")
+    second = tmp_path / "second-backup"
+
+    assert backed_up(monkeypatch, tmp_path, settings, second) == 0
+
+    assert ".check/note.txt" in [
+        entry["path"] for entry in manifest_of(second)["files"]
+    ]
+
+
+def test_the_journal_check_runs_in_a_drawn_private_directory_and_leaves_no_entry(
+    tmp_path, monkeypatch
+):
+    settings = real_sources(tmp_path)
+    real_connect = sqlite3.connect
+    drawn: list[tuple[str, int]] = []
+
+    def connect(database, *args, **kwargs):
+        directory = Path(database).parent
+        drawn.append((directory.name, stat.S_IMODE(directory.stat().st_mode)))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(verify_module.sqlite3, "connect", connect)
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 0
+
+    [(name, mode)] = drawn
+    assert name.startswith(".check-") and len(name) > len(".check-")
+    assert mode == 0o700
+    assert not drawn_check_directories(destination(tmp_path))
+
+
+def test_the_contract_names_the_prefix_of_the_check_directory_and_no_fixed_name():
+    """`CHECK_DIRECTORY` left with Task 12: what stays is the prefix."""
+    assert manifest_module.CHECK_PREFIX == ".check-"
+    assert not hasattr(manifest_module, "CHECK_DIRECTORY")
 
 
 def test_when_the_modes_do_not_survive_one_line_warns(tmp_path, monkeypatch, capsys):

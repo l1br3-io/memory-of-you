@@ -2,12 +2,13 @@
 
 import shutil
 import sqlite3
+import tempfile
 from pathlib import Path
 
 import relate
 
 from memory_of_you.backup.manifest import (
-    CHECK_DIRECTORY,
+    CHECK_PREFIX,
     VERIFY_FAILED,
     BackupError,
     SourceFile,
@@ -77,14 +78,15 @@ def journal_pass(
 ) -> None:
     """A copy of the journal copy, beside its `-wal` and `-shm` siblings when they travelled, answers exactly one row holding `ok`.
 
-    The check runs in `.check` inside the partial directory, which is removed
-    after; the command's own copies are never opened by SQLite. A copy that
-    fails is named after its file of the listing, not after the check.
+    The check runs in a directory whose name is drawn under the prefix the
+    Contract names, inside the partial directory, and that directory is
+    removed after; the command's own copies are never opened by SQLite. A
+    copy that fails is named after its file of the listing, not after the
+    check.
     """
     if journal_relative is None:
         return
-    check = partial / CHECK_DIRECTORY
-    check.mkdir(mode=0o700)
+    check = Path(tempfile.mkdtemp(prefix=CHECK_PREFIX, dir=partial))
     try:
         for name in (
             journal_relative,

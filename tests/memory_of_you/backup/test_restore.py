@@ -220,7 +220,7 @@ def test_a_journal_that_fails_its_check_on_restore_is_exit_1(
 
     def corrupts(source, target):
         real_copyfile(source, target)
-        if ".check" in Path(target).parts:
+        if any(part.startswith(".check-") for part in Path(target).parts):
             with open(target, "r+b") as handle:
                 handle.write(b"not a database")
 
