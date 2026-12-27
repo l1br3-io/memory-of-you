@@ -369,6 +369,23 @@ def io_hint(failure: OSError, command: str) -> str:
     )
 
 
+def escaped(text: str) -> str:
+    """A text with every character that is not printable in its escaped form, `\\xNN`, `\\uNNNN`, or `\\UNNNNNNNN` above four hexadecimal digits, so that no string of a manifest or of a path reaches the terminal as an instruction."""
+    printed: list[str] = []
+    for character in text:
+        if character.isprintable():
+            printed.append(character)
+            continue
+        point = ord(character)
+        if point < 0x100:
+            printed.append(f"\\x{point:02x}")
+        elif point < 0x10000:
+            printed.append(f"\\u{point:04x}")
+        else:
+            printed.append(f"\\U{point:08x}")
+    return "".join(printed)
+
+
 def refusal_of(
     failure: BaseException,
     *,

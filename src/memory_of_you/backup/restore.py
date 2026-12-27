@@ -20,6 +20,7 @@ from memory_of_you.backup.manifest import (
     RestoreReport,
     SourceFile,
     checked_files,
+    escaped,
     io_hint,
     io_message,
     read_manifest,
@@ -194,7 +195,9 @@ def _versions_line(manifest: dict) -> None:
     if recorded == installed:
         return
     print(
-        f"Note: the backup was made by relate-db {recorded}, and {installed} is installed; the next `just serve` will be the first to open the restored graph with the installed engine, so keep the backup",
+        escaped(
+            f"Note: the backup was made by relate-db {recorded}, and {installed} is installed; the next `just serve` will be the first to open the restored graph with the installed engine, so keep the backup"
+        ),
         file=sys.stderr,
     )
 

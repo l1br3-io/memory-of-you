@@ -8,7 +8,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from memory_of_you.backup.copy import make_backup
-from memory_of_you.backup.manifest import BackupError
+from memory_of_you.backup.manifest import BackupError, escaped
 from memory_of_you.backup.restore import restore_backup
 from memory_of_you.errors import MoyError
 from memory_of_you.guard import prepare_process
@@ -123,10 +123,14 @@ def _exit_code_of(error: MoyError) -> int:
 def _refuse(
     command: str, message: str, hint: str, exit_code: int = COULD_NOT_START
 ) -> int:
-    """Say on stderr why the command did not go on, and return its exit code."""
-    print(f"{command}: {message}", file=sys.stderr)
+    """Say on stderr why the command did not go on, and return its exit code.
+
+    This is the one place a refusal is printed, so this is where its message
+    and hint are escaped: the error objects keep the raw text.
+    """
+    print(f"{command}: {escaped(message)}", file=sys.stderr)
     if hint:
-        print(f"Hint: {hint}", file=sys.stderr)
+        print(f"Hint: {escaped(hint)}", file=sys.stderr)
     return exit_code
 
 

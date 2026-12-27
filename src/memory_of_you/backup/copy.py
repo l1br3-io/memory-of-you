@@ -23,6 +23,7 @@ from memory_of_you.backup.manifest import (
     BackupError,
     BackupReport,
     SourceFile,
+    escaped,
     refusal_of,
     write_manifest,
 )
@@ -341,6 +342,8 @@ def _warn_modes(destination: Path) -> None:
     """One warning when the filesystem did not keep what was made private."""
     if destination.stat().st_mode & 0o077:
         print(
-            f"Warning: the filesystem does not keep the private modes at {destination}, and the backup holds the whole graph",
+            escaped(
+                f"Warning: the filesystem does not keep the private modes at {destination}, and the backup holds the whole graph"
+            ),
             file=sys.stderr,
         )

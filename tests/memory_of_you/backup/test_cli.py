@@ -1,5 +1,7 @@
 """The command lines: `moy-backup` and `moy-restore` speak the envelope `moy-ingest` uses, a command that cannot begin leaves nothing behind, and a round trip on the real engine proves both. Every test works on directories it made itself."""
 
+import json
+import os
 import sqlite3
 
 import pytest
@@ -21,7 +23,10 @@ from memory_of_you.backup.manifest import (
     UNSAFE_ENTRY,
     BackupError,
 )
+from memory_of_you.backup.restore import restore_backup
+from memory_of_you.ingest import IngestSettings
 from tests.memory_of_you.backup.test_copy import SENTINEL
+from tests.memory_of_you.backup.test_manifest import a_backup
 
 
 def test_a_setting_with_a_value_it_cannot_take_is_refused_with_the_field_named(
@@ -173,3 +178,149 @@ def test_neither_command_writes_a_log_record_of_its_own(tmp_path, monkeypatch, c
     assert all(
         not record.name.startswith("memory_of_you.backup") for record in caplog.records
     )
+
+
+# An escape sequence a crafted backup can carry: it clears the screen and sets
+# the window title of the terminal that prints it as it is.
+SEQUENCE = "\x1b[2J\x1b]0;owned\x07"
+AS_TEXT = "\\x1b[2J\\x1b]0;owned\\x07"
+
+
+def test_an_escape_sequence_in_the_path_of_a_missing_file_is_printed_as_text(
+    tmp_path, monkeypatch, capsys
+):
+    """The first test of the area (P7c1): the manifest is untrusted, and the path of a file it names was printed as it was."""
+    backup_dir, manifest = a_backup(tmp_path)
+    gone = f"gone{SEQUENCE}.txt"
+    manifest["files"].append({"path": gone, "bytes": 1, "sha256": "0" * 64})
+    (backup_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+
+    assert restore([str(backup_dir), str(tmp_path / "into")]) == 2
+
+    err = capsys.readouterr().err
+    assert f"gone{AS_TEXT}.txt is missing from the backup" in err
+    assert "\x1b" not in err
+    assert "\x07" not in err
+    assert not (tmp_path / "into").exists()
+
+    # The error object keeps the raw text.
+    with pytest.raises(BackupError) as caught:
+        restore_backup(IngestSettings(), backup_dir, tmp_path / "into")
+    assert f"{gone} is missing from the backup" in caught.value.message
+
+
+def test_an_escape_sequence_in_the_recorded_version_is_printed_as_text_and_the_restore_goes_on(
+    tmp_path, monkeypatch, capsys
+):
+    """P7c2: the version note names what the manifest records, and a crafted version reached the terminal as it was."""
+    a_real_data_directory(tmp_path, monkeypatch)
+    assert backup([str(tmp_path / "backup")]) == 0
+    manifest = json.loads(
+        (tmp_path / "backup" / "manifest.json").read_text(encoding="utf-8")
+    )
+    manifest["versions"]["relate-db"] = f"0.0.0{SEQUENCE}"
+    (tmp_path / "backup" / "manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    capsys.readouterr()
+
+    assert restore([str(tmp_path / "backup"), str(tmp_path / "into")]) == 0
+
+    err = capsys.readouterr().err
+    assert f"made by relate-db 0.0.0{AS_TEXT}," in err
+    assert "\x1b" not in err
+    assert "\x07" not in err
+    assert (tmp_path / "into" / "graph.rl").is_file()
+
+
+@pytest.mark.parametrize(
+    "command, arguments",
+    [
+        ("backup", lambda root: [str(root / "made")]),
+        ("restore", lambda root: [str(root / "backup"), str(root / "into")]),
+    ],
+)
+def test_every_message_and_hint_passes_through_the_one_escape(
+    tmp_path, monkeypatch, capsys, command, arguments
+):
+    """Escaping happens where the commands print, so that no builder of a message has to remember."""
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    seen: list[str] = []
+    real = cli_module.escaped
+
+    def escape(text):
+        seen.append(text)
+        return real(text)
+
+    def refuse(*args):
+        raise BackupError(IO, f"a {SEQUENCE} message", f"a {SEQUENCE} hint", began=True)
+
+    monkeypatch.setattr(cli_module, "escaped", escape)
+    monkeypatch.setattr(
+        cli_module,
+        "make_backup" if command == "backup" else "restore_backup",
+        refuse,
+    )
+
+    assert getattr(cli_module, command)(arguments(tmp_path)) == 1
+
+    assert seen == [f"a {SEQUENCE} message", f"a {SEQUENCE} hint"]
+    assert (
+        capsys.readouterr().err
+        == f"moy-{command}: a {AS_TEXT} message\nHint: a {AS_TEXT} hint\n"
+    )
+
+
+def test_a_path_of_the_data_directory_is_escaped_as_well(tmp_path, monkeypatch, capsys):
+    """A path is a string of the machine, not only of a manifest: the data directory does not exist, and its name is said escaped."""
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / f"da{SEQUENCE}ta"))
+
+    assert backup([str(tmp_path / "backup")]) == 2
+
+    err = capsys.readouterr().err
+    assert f"da{AS_TEXT}ta does not exist" in err
+    assert "\x1b" not in err
+
+
+def test_the_warning_of_the_modes_names_its_path_escaped(tmp_path, monkeypatch, capsys):
+    """The one line of stderr a made backup prints names the destination: it goes through the same escape."""
+    a_real_data_directory(tmp_path, monkeypatch)
+    real_rename = os.rename
+
+    def rename_then_open(source, target):
+        real_rename(source, target)
+        os.chmod(target, 0o755)
+
+    monkeypatch.setattr(manifest_module.os, "rename", rename_then_open)
+    made = tmp_path / f"back{SEQUENCE}up"
+
+    assert backup([str(made)]) == 0
+
+    err = capsys.readouterr().err
+    assert f"the private modes at {tmp_path / f'back{AS_TEXT}up'}," in err
+    assert "\x1b" not in err
+
+
+@pytest.mark.parametrize(
+    "raw, as_text",
+    [
+        (SEQUENCE, AS_TEXT),
+        ("a\nb", "a\\x0ab"),
+        (
+            "caf\u00e9 \u65e5\u672c\u8a9e \u0627\u0644\u0639\u0631\u0628\u064a\u0629",
+            "caf\u00e9 \u65e5\u672c\u8a9e \u0627\u0644\u0639\u0631\u0628\u064a\u0629",
+        ),
+        ("plain", "plain"),
+        ("", ""),
+        ("\u00a0", "\\xa0"),
+        ("\u2028", "\\u2028"),
+        ("\U000e0001", "\\U000e0001"),
+        ("\x7f", "\\x7f"),
+    ],
+)
+def test_the_escape_prints_what_is_not_printable_in_its_hexadecimal_form(raw, as_text):
+    """A newline is escaped, so one refusal stays one line; letters of any script pass as they are."""
+    assert manifest_module.escaped(raw) == as_text
+    assert manifest_module.escaped(raw).isprintable()
