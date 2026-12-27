@@ -55,16 +55,21 @@ PRE_FLIGHT = (
 # The hint of every refusal that means a source moved while it was read.
 STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
 
-# The keys of the Contract's shape, with the kinds of their values.
+# The keys of the Contract's shape, with the kinds of their values. A backup
+# always has a graph; its journal is optional.
 SHAPE = (
     ("format", int),
     ("made", str),
     ("versions", dict),
     ("episodes", int),
-    ("graph", (str, type(None))),
+    ("graph", str),
     ("journal", (str, type(None))),
     ("files", list),
 )
+
+# The keys whose value is a count: an `int`, which a `bool` passes as, and
+# never below zero.
+COUNTS = ("format", "episodes")
 
 
 class BackupError(MoyError):
@@ -154,6 +159,9 @@ def read_manifest(backup_dir: Path) -> dict:
     """The manifest read as the data it is: present, JSON, the Contract's object, of the format this code reads.
 
     Nothing in it is carried out; what a path names is only ever named.
+    Whatever it holds is refused, never crashed on: a number too long or a
+    nest too deep for the parser is not JSON, a count is no `bool`, and a
+    graph is always named.
     """
     try:
         text = (backup_dir / MANIFEST_NAME).read_text(encoding="utf-8")
@@ -165,7 +173,7 @@ def read_manifest(backup_dir: Path) -> dict:
         ) from None
     try:
         manifest = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         raise BackupError(
             RESTORE_MANIFEST,
             "The manifest is not JSON",
@@ -179,6 +187,13 @@ def read_manifest(backup_dir: Path) -> dict:
         )
     for name, kinds in SHAPE:
         if not isinstance(manifest.get(name), kinds):
+            raise BackupError(
+                RESTORE_MANIFEST,
+                f"The manifest's {name} is not what the Contract's shape names",
+                "Point `moy-restore` at a directory a backup made",
+            )
+    for name in COUNTS:
+        if isinstance(manifest[name], bool) or manifest[name] < 0:
             raise BackupError(
                 RESTORE_MANIFEST,
                 f"The manifest's {name} is not what the Contract's shape names",

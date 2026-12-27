@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from memory_of_you.backup.cli import restore
 from memory_of_you.backup.manifest import (
     MANIFEST_NAME,
     BackupError,
@@ -152,6 +153,53 @@ def test_a_manifest_of_another_format_is_refused(tmp_path):
 
     assert error.code == "RESTORE_MANIFEST"
     assert "2" in error.message and "1" in error.message
+
+
+def test_a_number_too_long_for_the_parser_is_refused_as_not_json(tmp_path, capsys):
+    """The first test of the area (P7b): the parser's own limit is a refusal, not a traceback."""
+    backup, _ = a_backup(tmp_path)
+    text = (backup / MANIFEST_NAME).read_text(encoding="utf-8")
+    (backup / MANIFEST_NAME).write_text(
+        text.replace('"episodes": 3', '"episodes": ' + "1" * 5000),
+        encoding="utf-8",
+    )
+
+    assert restore([str(backup), str(tmp_path / "into")]) == 2
+
+    assert "The manifest is not JSON" in capsys.readouterr().err
+    assert not (tmp_path / "into").exists()
+
+
+def test_a_nest_too_deep_for_the_parser_is_refused_as_not_json(tmp_path):
+    """P7d: two hundred thousand levels deep."""
+    backup, _ = a_backup(tmp_path)
+    (backup / MANIFEST_NAME).write_text("[" * 200000 + "]" * 200000, encoding="utf-8")
+
+    error = refused(backup)
+
+    assert error.code == "RESTORE_MANIFEST"
+    assert error.message == "The manifest is not JSON"
+
+
+def test_a_graph_that_is_null_is_refused_where_a_journal_may_be(tmp_path):
+    """P7e: a backup always has a graph; a journal is optional."""
+    error = refused(a_backup(tmp_path, graph=None)[0])
+
+    assert error.code == "RESTORE_MANIFEST"
+    assert "is not what the Contract's shape names" in error.message
+
+    read_back, _ = read(a_backup(tmp_path, journal=None)[0])
+    assert read_back["journal"] is None
+
+
+@pytest.mark.parametrize("field", ["format", "episodes"])
+@pytest.mark.parametrize("value", [True, -1])
+def test_a_count_that_is_a_boolean_or_below_zero_is_refused(tmp_path, field, value):
+    """P7f: `true` read as 1, and a count below zero. The message that quotes a format is reached by an int alone."""
+    error = refused(a_backup(tmp_path, **{field: value})[0])
+
+    assert error.code == "RESTORE_MANIFEST"
+    assert "is not what the Contract's shape names" in error.message
 
 
 @pytest.mark.parametrize(
