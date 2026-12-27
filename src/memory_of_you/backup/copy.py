@@ -15,6 +15,7 @@ from memory_of_you.backup.manifest import (
     NOTHING_TO_COPY,
     PARTIAL_SUFFIX,
     SOURCE_OUTSIDE,
+    SPACE_MARGIN_BYTES,
     UNSAFE_ENTRY,
     VERIFY_FAILED,
     BackupError,
@@ -27,7 +28,6 @@ from memory_of_you.ingest import IngestSettings
 
 EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
 CHUNK_BYTES = 1 << 20
-SPACE_MARGIN_BYTES = 1 << 20
 
 _STABILITY_HINT = "Stop `just serve` and `just ingest`, then run the backup again"
 

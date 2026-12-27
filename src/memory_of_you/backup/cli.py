@@ -1,4 +1,4 @@
-"""The command line: `moy-backup <destination>`, with the envelope `moy-ingest` uses. A command that cannot begin leaves nothing behind."""
+"""The command line: `moy-backup <destination>` and `moy-restore <backup> [into]`, with the envelope `moy-ingest` uses. A command that cannot begin leaves nothing behind."""
 
 import argparse
 import sys
@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from memory_of_you.backup.copy import make_backup
 from memory_of_you.backup.manifest import BEGAN
+from memory_of_you.backup.restore import restore_backup
 from memory_of_you.errors import MoyError
 from memory_of_you.guard import prepare_process
 from memory_of_you.ingest import IngestSettings
@@ -25,16 +26,73 @@ def backup(argv: Sequence[str] | None = None) -> int:
         settings = IngestSettings()
     except ValidationError as error:
         return _refuse(
-            "A setting has a value it cannot take", f"Check {_refused(error)}"
+            "moy-backup",
+            "A setting has a value it cannot take",
+            f"Check {_refused(error)}",
         )
     try:
         prepare_process(settings)
         report = make_backup(settings, arguments.destination)
     except MoyError as error:
         exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
-        return _refuse(error.message, error.hint, exit_code)
+        return _refuse("moy-backup", error.message, error.hint, exit_code)
     print(_report(report))
     return MADE
+
+
+def restore(argv: Sequence[str] | None = None) -> int:
+    """Run one restore from the command line and return its exit code: 0 when restored, 1 when it began and refused its own result, 2 when it could not begin."""
+    arguments = _parse_restore(argv)
+    try:
+        settings = IngestSettings()
+    except ValidationError as error:
+        return _refuse(
+            "moy-restore",
+            "A setting has a value it cannot take",
+            f"Check {_refused(error)}",
+        )
+    try:
+        prepare_process(settings)
+        restore_backup(settings, arguments.backup, arguments.into)
+    except MoyError as error:
+        exit_code = REFUSED_OWN_RESULT if error.code in BEGAN else COULD_NOT_START
+        return _refuse("moy-restore", error.message, error.hint, exit_code)
+    return MADE
+
+
+def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """The command's arguments: the destination, a directory that does not exist yet."""
+    parser = argparse.ArgumentParser(
+        prog="moy-backup",
+        description="Make a consistent, verified copy of the whole data directory.",
+    )
+    parser.add_argument(
+        "destination",
+        type=Path,
+        help="the new directory the backup becomes",
+    )
+    return parser.parse_args(argv)
+
+
+def _parse_restore(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """The command's arguments: the backup a restore reads, and the new directory it becomes."""
+    parser = argparse.ArgumentParser(
+        prog="moy-restore",
+        description="Restore a backup into a new directory, all or nothing.",
+    )
+    parser.add_argument(
+        "backup",
+        type=Path,
+        help="the directory a backup made",
+    )
+    parser.add_argument(
+        "into",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="the new directory to restore into; omitted, the data directory",
+    )
+    return parser.parse_args(argv)
 
 
 def _report(report) -> str:
@@ -53,28 +111,11 @@ def _size(total: int) -> str:
     return f"{mib:.1f} MiB"
 
 
-def restore(argv: Sequence[str] | None = None) -> int:
-    """`moy-restore` arrives with its own task; the console script names it from here."""
-    raise NotImplementedError("the restore command is its own task")
-
-
-def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """The command's arguments: the destination, a directory that does not exist yet."""
-    parser = argparse.ArgumentParser(
-        prog="moy-backup",
-        description="Make a consistent, verified copy of the whole data directory.",
-    )
-    parser.add_argument(
-        "destination",
-        type=Path,
-        help="the new directory the backup becomes",
-    )
-    return parser.parse_args(argv)
-
-
-def _refuse(message: str, hint: str, exit_code: int = COULD_NOT_START) -> int:
-    """Say on stderr why a backup did not go on, and return its exit code."""
-    print(f"moy-backup: {message}", file=sys.stderr)
+def _refuse(
+    command: str, message: str, hint: str, exit_code: int = COULD_NOT_START
+) -> int:
+    """Say on stderr why the command did not go on, and return its exit code."""
+    print(f"{command}: {message}", file=sys.stderr)
     if hint:
         print(f"Hint: {hint}", file=sys.stderr)
     return exit_code
