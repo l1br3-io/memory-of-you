@@ -125,7 +125,7 @@ async def ask(
 
 
 def json_only(request: Request) -> None:
-    """Refuse a body that was not sent as JSON, before it is read.
+    """Refuse a body that was not sent as JSON, before the route runs.
 
     A page on another origin can send `text/plain`, a form or a file, and none
     of those is JSON.
