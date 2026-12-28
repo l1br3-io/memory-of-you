@@ -342,6 +342,18 @@ def test_api_token_at_the_top_is_not_in_the_listing(tmp_path):
     assert [entry.path for entry in listing] == ["graph.rl", "ingest.db"]
 
 
+def test_the_cloud_key_at_the_top_is_not_in_the_listing_either(tmp_path):
+    settings = sources(tmp_path)
+    (settings.data_dir / "api-token").write_bytes(b"a token is never in a backup")
+    (settings.data_dir / "cloud-llm-key").write_bytes(
+        b"a key is money, and is not in a backup"
+    )
+
+    listing = list_sources(settings)
+
+    assert [entry.path for entry in listing] == ["graph.rl", "ingest.db"]
+
+
 def test_the_listing_holds_every_regular_file_by_relative_path_sorted(tmp_path):
     settings = sources(tmp_path)
     (settings.data_dir / "sub").mkdir()

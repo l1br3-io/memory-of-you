@@ -212,9 +212,14 @@ def test_a_backup_of_a_real_store_and_journal_is_made_and_named(
     assert counted == [{"count(n)": 3}]
 
 
-def test_api_token_is_in_neither_the_copy_nor_the_manifest(tmp_path, monkeypatch):
+def test_the_token_and_the_cloud_key_are_in_neither_the_copy_nor_the_manifest(
+    tmp_path, monkeypatch
+):
     settings = real_sources(tmp_path)
     (settings.data_dir / "api-token").write_bytes(b"a token is never in a backup")
+    (settings.data_dir / "cloud-llm-key").write_bytes(
+        b"a key is money, and is not in a backup"
+    )
 
     assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 0
 
@@ -224,6 +229,7 @@ def test_api_token_is_in_neither_the_copy_nor_the_manifest(tmp_path, monkeypatch
         "ingest.db",
     ]
     assert not (made / "api-token").exists()
+    assert not (made / "cloud-llm-key").exists()
 
 
 def test_a_backup_without_a_journal_names_it_null_in_the_manifest(

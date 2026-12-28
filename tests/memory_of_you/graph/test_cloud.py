@@ -1,14 +1,23 @@
-"""Tests for memory_of_you.graph.cloud: the cloud completer's state, and what its one request holds."""
+"""Tests for memory_of_you.graph.cloud: the cloud completer's state, what its one request holds, and the key's one place in a whole run through the API."""
 
 import asyncio
 import json
 import logging
 import socket
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 
 import pytest
+from fastapi.testclient import TestClient
 
+from memory_of_you.api import app as app_module
+from memory_of_you.api.app import create_app
+from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.token import read_token
+from memory_of_you.ask import Answer
 from memory_of_you.ask.settings import AskSettings
+from memory_of_you.graph import GraphWithCloud
 from memory_of_you.graph.cloud import (
     ALLOWED_HEADERS,
     CLOUD_TIMEOUT_SECONDS,
@@ -18,6 +27,8 @@ from memory_of_you.graph.cloud import (
     split_base_url,
 )
 from memory_of_you.graph.cloud_key import KEY_FILE_NAME, KeyFileError, read_key
+from memory_of_you.logging_setup import setup_logging
+from memory_of_you.ollama import OllamaStatus
 from tests.memory_of_you.fakes.cloud import (
     BASE_URL,
     HOST,
@@ -26,11 +37,13 @@ from tests.memory_of_you.fakes.cloud import (
     MESSAGES,
     MODEL,
     QUESTION,
+    READY,
     Draft,
     ask,
     completer,
     make_key,
 )
+from tests.memory_of_you.fakes.graph import FakeGraph
 
 PATH_MARKER = "MARKER-path-4b7d"
 
@@ -429,3 +442,103 @@ def test_the_local_models_name_is_left_at_the_completer_and_never_sent(
     assert transport.body()["model"] == MODEL
     for request in transport.requests:
         assert LOCAL_MODEL not in request.content.decode()
+
+
+# ---- The whole run, through the API: the key in one place ----
+
+
+class AskingEngine:
+    """The engine as far as the cloud is concerned: it asks the graph it was given for one completion, as the real one does, and answers from the reply."""
+
+    def __init__(self) -> None:
+        self.graphs: list[object] = []
+
+    async def __call__(self, question, graph, settings) -> Answer:
+        self.graphs.append(graph)
+        reply = await graph.complete_json(
+            MESSAGES, Draft, model=LOCAL_MODEL, max_tokens=77
+        )
+        return Answer(is_refused=False, text=reply.answer, citations=(), reason=None)
+
+
+@asynccontextmanager
+async def a_fake_graph(settings) -> AsyncIterator[FakeGraph]:
+    """The app's graph opener, handing it the fake graph."""
+    yield FakeGraph()
+
+
+def ollama_up(settings, models: Sequence[str] = ()) -> OllamaStatus:
+    """The Ollama check, answering for an Ollama that runs: nothing here reaches Ollama."""
+    return OllamaStatus(True, "0.12.6", frozenset({"deepseek-r1:7b"}), ())
+
+
+@pytest.mark.parametrize("level", ["INFO", "DEBUG"])
+def test_through_the_api_the_key_is_in_one_place_of_the_whole_run(
+    tmp_path, monkeypatch, caplog, level
+):
+    """A ticked question, from the page's health read to its answer, with the logs as the entry point sets them at this level.
+
+    The key goes to the provider in the one request's `Authorization` header
+    and reaches no other place: no log record, no reply to the page, nothing
+    the page sent.
+    """
+    make_key(tmp_path)
+    built, transport, _ = completer(tmp_path, **READY)
+    settings = ApiSettings(data_dir=tmp_path, web_dist=None, log_level=level)
+    # An entry point readies a process once, with the guard among it; a test
+    # process is not that process. Its logging is set up here as it would be.
+    monkeypatch.setattr(app_module, "prepare_process", lambda settings: None)
+    engine = AskingEngine()
+    app = create_app(
+        settings,
+        open_graph=a_fake_graph,
+        engine=engine,
+        check_ollama=ollama_up,
+        cloud=built,
+    )
+    setup_logging(settings)
+
+    with (
+        caplog.at_level(level),
+        TestClient(app, base_url="http://127.0.0.1") as client,
+    ):
+        client.headers["Authorization"] = f"Bearer {read_token(tmp_path)}"
+        health = client.get("/api/health")
+        answer = client.post(
+            "/api/answers", json={"question": QUESTION, "useCloud": True}
+        )
+
+    assert health.status_code == 200
+    assert health.json()["cloud"] == {
+        "state": "READY",
+        "model": MODEL,
+        "host": HOST,
+        "missing": [],
+    }
+    assert answer.status_code == 200
+    assert answer.json()["status"] == "ANSWERED"
+    assert answer.json()["model"] == {"kind": "cloud", "name": MODEL}
+    assert isinstance(engine.graphs[0], GraphWithCloud)
+    [request] = transport.requests
+
+    # Every place the key could have reached besides its file.
+    places = [
+        f"the request's {name} header"
+        for name, value in request.headers.items()
+        if KEY in value
+    ]
+    places += [
+        f"a log line of {record.name} at {record.levelname}"
+        for record in caplog.records
+        if KEY in record.getMessage()
+    ]
+    for name, response in (("the health read", health), ("the answer", answer)):
+        if KEY in response.text:
+            places.append(f"the reply to {name}")
+    places += [
+        f"the page's {name} header"
+        for name, value in client.headers.items()
+        if KEY in value
+    ]
+    assert places == ["the request's authorization header"]
+    assert request.headers["authorization"] == f"Bearer {KEY}"

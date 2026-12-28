@@ -34,7 +34,9 @@ from memory_of_you.backup.verify import (
 )
 from memory_of_you.ingest import IngestSettings
 
-EXCLUDED_PATHS = ("api-token",)  # relative to the data directory
+# Relative to the data directory: the caller token, a door, and the cloud
+# key, money.
+EXCLUDED_PATHS = ("api-token", "cloud-llm-key")
 
 
 def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
