@@ -111,3 +111,7 @@ backup *args:
 # Restore a backup into a new directory (a second argument names it; none means the data directory).
 restore *args:
     uv run moy-restore {{args}}
+
+# The MCP server on stdio (requires the server running). An MCP client starts it.
+mcp:
+    uv run moy-mcp

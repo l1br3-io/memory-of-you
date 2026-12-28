@@ -19,6 +19,7 @@ dependencies = [
 
 [project.scripts]
 moy-ingest = "memory_of_you.ingest.cli:main"
+moy-mcp = "memory_of_you.mcp.cli:main"
 moy-open = "memory_of_you.api.open_page:main"
 moy-backup = "memory_of_you.backup.cli:backup"
 moy-restore = "memory_of_you.backup.cli:restore"
