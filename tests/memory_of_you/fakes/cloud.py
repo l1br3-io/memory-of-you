@@ -157,18 +157,24 @@ def completer(
 class FakeCompleter:
     """Stands in for the cloud completer and records what it was asked: the state, and each completion.
 
-    `replies` are given back in turn, an exception raised, a model returned;
-    asked for more than it holds, it fails the test.
+    `health` is the state it reports, READY by default; `replies` are given
+    back in turn, an exception raised, a model returned; asked for more than
+    it holds, it fails the test.
     """
 
-    def __init__(self, replies: Sequence[BaseModel | Exception] = ()) -> None:
+    def __init__(
+        self,
+        replies: Sequence[BaseModel | Exception] = (),
+        health: CloudHealth | None = None,
+    ) -> None:
+        self.health = health or CloudHealth("READY", MODEL, HOST, ())
         self.states = 0
         self.completions: list[Completion] = []
         self.replies: list[BaseModel | Exception] = list(replies)
 
     def state(self) -> CloudHealth:
         self.states += 1
-        return CloudHealth("READY", MODEL, HOST, ())
+        return self.health
 
     async def complete_json(
         self,

@@ -40,10 +40,18 @@ class AnswerBody(Wire):
     citations: list[Citation]
 
 
+class ModelInfo(Wire):
+    """Which model answered: the one on this machine, or the cloud model the owner ticked for this question. `moy-mcp` never ticks, and reads it for what it is."""
+
+    kind: Literal["local", "cloud"]
+    name: str
+
+
 class Answered(Wire):
-    """A question answered: the answer and the messages it rests on."""
+    """A question answered: which model answered, the answer and the messages it rests on."""
 
     status: Literal["ANSWERED"] = "ANSWERED"
+    model: ModelInfo
     answer: AnswerBody
 
 

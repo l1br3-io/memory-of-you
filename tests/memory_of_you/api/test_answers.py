@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -10,7 +11,14 @@ from threading import Event
 import pytest
 
 from memory_of_you.ask import Answer, AskTimeout, Citation, RefusalReason
-from memory_of_you.graph import GraphError
+from memory_of_you.graph import (
+    CloudCompleter,
+    CloudError,
+    GraphError,
+    GraphWithCloud,
+)
+from memory_of_you.graph import cloud as cloud_module
+from memory_of_you.graph.cloud import CloudHealth, CloudSettings
 from tests.memory_of_you.api.conftest import (
     BODY_LIMIT,
     JSON,
@@ -19,6 +27,14 @@ from tests.memory_of_you.api.conftest import (
     ScriptedEngine,
     envelope,
 )
+from tests.memory_of_you.fakes.cloud import BASE_URL as CLOUD_BASE_URL
+from tests.memory_of_you.fakes.cloud import (
+    HOST,
+    Draft,
+    FakeCompleter,
+)
+from tests.memory_of_you.fakes.cloud import MODEL as CLOUD_MODEL
+from tests.memory_of_you.fakes.graph import Completion
 
 BODY = json.dumps(QUESTION)
 A_CITATION = Citation(
@@ -37,6 +53,7 @@ AN_ANSWER = Answer(
 )
 ON_THE_WIRE = {
     "status": "ANSWERED",
+    "model": {"kind": "local", "name": "deepseek-r1:7b"},
     "answer": {
         "text": "Anna moved to Lisbon in March 2024.",
         "citations": [
@@ -429,3 +446,208 @@ def test_the_engine_is_free_again_after_a_failure(api):
     assert first.status_code == 500
     assert second.status_code == 200
     assert len(calls) == 2
+
+
+# ---- The cloud: a tick on the question ----
+
+CLOUD_QUESTION = {**QUESTION, "useCloud": True}
+APP_LOGGER = "memory_of_you.api.app"
+# The table of SPEC-cloud-llm.md, written out here so a change to a message is seen.
+CLOUD_CODES = [
+    (
+        "CLOUD_NOT_CONFIGURED",
+        "The cloud model is not set up. The server log says what is missing.",
+    ),
+    ("CLOUD_KEY_REFUSED", "The cloud model did not accept the key."),
+    ("CLOUD_BUSY", "The cloud model is busy. Try again in a moment."),
+    (
+        "CLOUD_BAD_REQUEST",
+        "The cloud model did not take the request. Its settings may not fit it; the server log says the status.",
+    ),
+    ("CLOUD_UNREACHABLE", "The cloud model could not be reached."),
+    ("CLOUD_FAILED", "The cloud model could not answer. The server log says why."),
+]
+NOT_CONFIGURED = {"error": {"code": CLOUD_CODES[0][0], "message": CLOUD_CODES[0][1]}}
+
+
+@pytest.mark.parametrize(
+    "sent", [QUESTION, {**QUESTION, "useCloud": False}], ids=["left out", "false"]
+)
+def test_a_request_that_did_not_ask_runs_no_cloud_code(api, sent):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = FakeCompleter()
+
+    with api.serving() as client:
+        before = api.cloud.states  # start-up reads the state once, for its warning
+        response = client.post("/api/answers", json=sent)
+
+    assert response.status_code == 200
+    assert response.json() == ON_THE_WIRE
+    # The request asked neither the state nor a completion, and the engine
+    # had the graph as before.
+    assert api.cloud.states == before
+    assert api.cloud.completions == []
+    assert isinstance(api.engine.graphs[0], GraphWithCloud) is False
+
+
+def test_a_local_question_reads_no_key_looks_up_no_name_and_builds_no_client(
+    api, monkeypatch
+):
+    def no_key(path) -> str:
+        raise AssertionError("the key file was read")
+
+    async def no_lookup(host, port):
+        raise AssertionError("a name was looked up")
+
+    def no_client(**kwargs):
+        raise AssertionError("a client was built")
+
+    monkeypatch.setattr(cloud_module, "AsyncOpenAI", no_client)
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = CloudCompleter(
+        CloudSettings(
+            data_dir=api.data_dir,
+            cloud_llm_base_url=CLOUD_BASE_URL,
+            cloud_llm_model=CLOUD_MODEL,
+        ),
+        read_key=no_key,
+        resolve=no_lookup,
+    )
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.status_code == 200
+    assert api.engine.calls == [QUESTION["question"]]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["true", "yes", 1, None],
+    ids=["the word true", "yes", "1", "null"],
+)
+def test_use_cloud_is_a_boolean_and_anything_else_is_refused_before_the_engine(
+    api, value
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = FakeCompleter()
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json={**QUESTION, "useCloud": value})
+
+    assert response.status_code == 422
+    assert envelope(response)["code"] == "VALIDATION_ERROR"
+    assert api.engine.calls == []
+
+
+def test_with_the_tick_and_the_cloud_not_ready_the_question_is_a_503_and_the_engine_is_not_called(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = FakeCompleter(
+        health=CloudHealth("NOT_READY", CLOUD_MODEL, HOST, ("key",))
+    )
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=CLOUD_QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == NOT_CONFIGURED
+    assert response.headers["cache-control"] == "no-store"
+    assert api.engine.calls == []
+    assert api.cloud.completions == []
+
+
+def test_with_the_tick_and_the_cloud_ready_the_engine_is_given_the_graph_with_the_cloud(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = FakeCompleter([Draft(answer="fine")])
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=CLOUD_QUESTION)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        **ON_THE_WIRE,
+        "model": {"kind": "cloud", "name": CLOUD_MODEL},
+    }
+    # The graph the engine was handed wraps the app's own graph and the
+    # completer: a completion through it reaches the completer.
+    (graph,) = api.engine.graphs
+    assert isinstance(graph, GraphWithCloud)
+    assert asyncio.run(graph.complete_json([("user", "q")], Draft)) == Draft(
+        answer="fine"
+    )
+    assert api.cloud.completions == [Completion((("user", "q"),), Draft, None, 1024)]
+
+
+@pytest.mark.parametrize(
+    ("code", "message"), CLOUD_CODES, ids=[code for code, _ in CLOUD_CODES]
+)
+def test_each_cloud_failure_is_its_own_503_with_the_tables_message_and_no_store(
+    api, code, message
+):
+    api.engine = ScriptedEngine(CloudError(code, "MARKER-cause-7b1c", 500))
+    api.cloud = FakeCompleter()
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=CLOUD_QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == {"error": {"code": code, "message": message}}
+    assert response.headers["cache-control"] == "no-store"
+    assert "MARKER-cause" not in response.text
+
+
+def test_a_cloud_failure_is_the_clouds_while_ollama_is_down_and_ollama_is_not_checked(
+    api,
+):
+    api.engine = ScriptedEngine(CloudError("CLOUD_BUSY", "RateLimitError", 429))
+    api.ollama = FakeOllama(up=False)
+    api.cloud = FakeCompleter()
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=CLOUD_QUESTION)
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": {"code": "CLOUD_BUSY", "message": CLOUD_CODES[2][1]}
+    }
+    assert api.ollama.requests == []
+
+
+@pytest.mark.parametrize(
+    "settings, named",
+    [({}, "deepseek-r1:7b"), ({"answer_model": "qwen3:4b"}, "qwen3:4b")],
+    ids=["the graph's model", "the answer model"],
+)
+def test_a_local_answer_names_the_model_that_answered(api, settings, named):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving(api.settings(**settings)) as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert response.json()["model"] == {"kind": "local", "name": named}
+
+
+def test_a_question_that_finds_the_cloud_not_ready_warns_once_per_process(api, caplog):
+    caplog.set_level(logging.WARNING)
+    api.engine = ScriptedEngine(AN_ANSWER)
+    api.cloud = FakeCompleter()
+
+    with api.serving() as client:
+        # Ready at start-up; the key file is gone by the time a question asks.
+        api.cloud.health = CloudHealth("NOT_READY", CLOUD_MODEL, HOST, ("key",))
+        for _ in range(2):
+            response = client.post("/api/answers", json=CLOUD_QUESTION)
+            assert response.status_code == 503
+
+    lines = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == APP_LOGGER and "cloud" in record.getMessage()
+    ]
+    # The same line as at start-up, under its own event.
+    assert lines == ["api.cloud_not_ready cloud=NOT_READY missing=key"]
+    assert CLOUD_MODEL not in caplog.text

@@ -15,8 +15,9 @@ AT = datetime(2025, 3, 2, 14, 5, tzinfo=UTC)
 
 
 def api_answered() -> api.Answered:
-    """An answer as the API serializes one: two citations, one without a chat name and without a time."""
+    """An answer as the API serializes one: by the local model, with two citations, one without a chat name and without a time."""
     return api.Answered(
+        model=api.ModelInfo(kind="local", name="deepseek-r1:7b"),
         answer=api.AnswerBody(
             text="You moved in March 2025.",
             citations=[
@@ -37,7 +38,7 @@ def api_answered() -> api.Answered:
                     excerpt="A message without a time",
                 ),
             ],
-        )
+        ),
     )
 
 

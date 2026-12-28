@@ -9,6 +9,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from memory_of_you.api.schemas import ErrorBody, ErrorEnvelope
+from memory_of_you.graph import CloudError
 from memory_of_you.ollama import OllamaStatus
 
 LOGGER = logging.getLogger(__name__)
@@ -67,6 +68,11 @@ def sorted_by_ollama(status: OllamaStatus) -> ApiError:
             f"Ollama cannot answer now. Missing models: {', '.join(missing)}.",
         )
     return ApiError(503, "GRAPH_UNAVAILABLE", GRAPH_UNAVAILABLE_MESSAGE)
+
+
+def cloud_failure(error: CloudError) -> ApiError:
+    """A cloud failure as its own 503: the code and the message of the cloud's table, and neither the cause nor anything the provider said."""
+    return ApiError(503, error.code, error.message)
 
 
 async def raised_by_framework(request: Request, error: HTTPException) -> JSONResponse:

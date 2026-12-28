@@ -23,6 +23,7 @@ from memory_of_you.api.errors import (
     UNSUPPORTED_MEDIA_TYPE_MESSAGE,
     ApiError,
     ErrorBoundary,
+    cloud_failure,
     invalid_request,
     raised_by_framework,
     raised_by_us,
@@ -34,11 +35,13 @@ from memory_of_you.api.schemas import (
     Answered,
     AnswerRequest,
     HealthResponse,
+    ModelInfo,
     Refused,
     TicketIssued,
     TokenGranted,
     TokenRequest,
     answered,
+    cloud_state,
     graph_state,
     ollama_health,
     refused,
@@ -48,17 +51,24 @@ from memory_of_you.api.tickets import TicketStore
 from memory_of_you.api.token import ensure_token
 from memory_of_you.ask import Answer, AskSettings, AskTimeout, answer
 from memory_of_you.graph import (
+    CloudCompleter,
+    CloudError,
     Graph,
     GraphError,
     GraphHealth,
     GraphSettings,
+    GraphWithCloud,
     open_graph,
 )
+from memory_of_you.graph.cloud import CloudHealth, CloudSettings
 from memory_of_you.guard import prepare_process
 from memory_of_you.ollama import OllamaStatus, check_ollama
 from memory_of_you.settings import AppSettings, ensure_data_dir
 
 LOGGER = logging.getLogger(__name__)
+
+# Set once a NOT_READY cloud has been warned of in this process.
+_not_ready_warned = False
 
 # What `create_app` takes in place of the real graph opener, engine and Ollama check.
 type OpenGraph = Callable[[GraphSettings], AbstractAsyncContextManager[Graph]]
@@ -101,25 +111,50 @@ async def graph_health(graph: Graph | None) -> GraphHealth | None:
     return None if graph is None else await graph.health()
 
 
+def warn_cloud_not_ready(health: CloudHealth, event: str) -> None:
+    """Warn once per process that the cloud is not ready, in the line `api.<event>`: what is missing, and no value of any setting."""
+    global _not_ready_warned
+    if _not_ready_warned:
+        return
+    _not_ready_warned = True
+    LOGGER.warning("api.%s cloud=NOT_READY missing=%s", event, ",".join(health.missing))
+
+
 async def ask(
     question: str,
     running: _Running,
     settings: ApiSettings,
     engine: Engine,
     check: Check,
-) -> Answer:
-    """Put one question to the engine, one at a time.
+    cloud: CloudCompleter,
+    use_cloud: bool,
+) -> tuple[Answer, ModelInfo]:
+    """Put one question to the engine, one at a time, and say which model answered it.
 
-    A failure the engine names comes back as the `ApiError` that says which:
-    a timeout, or a graph failure sorted by what Ollama serves now.
+    A tick on the question sends its one completion to the cloud model: the
+    engine is given the graph wrapped for that, and only once the completer
+    says it is ready. A failure the engine names comes back as the `ApiError`
+    that says which: a timeout, a cloud failure as its own, or a graph failure
+    sorted by what Ollama serves now.
     """
     if running.graph is None:
         raise ApiError(503, "GRAPH_UNAVAILABLE", GRAPH_UNAVAILABLE_MESSAGE)
+    graph: Graph = running.graph
+    model = ModelInfo(kind="local", name=settings.answer_model or settings.llm_model)
+    if use_cloud:
+        health = cloud.state()
+        if health.state != "READY" or health.model is None:
+            warn_cloud_not_ready(health, "cloud_not_ready")
+            raise cloud_failure(CloudError("CLOUD_NOT_CONFIGURED")) from None
+        graph = GraphWithCloud(running.graph, cloud)
+        model = ModelInfo(kind="cloud", name=health.model)
     try:
         async with running.lock:
-            return await engine(question, running.graph, settings)
+            return await engine(question, graph, settings), model
     except AskTimeout:
         raise ApiError(504, "ANSWER_TIMEOUT", ANSWER_TIMEOUT_MESSAGE) from None
+    except CloudError as error:
+        raise cloud_failure(error) from None
     except GraphError:
         raise sorted_by_ollama(await ollama_status(settings, check)) from None
 
@@ -146,10 +181,18 @@ def create_app(
     open_graph: OpenGraph = open_graph,
     engine: Engine = answer,
     check_ollama: Check = check_ollama,
+    cloud: CloudCompleter | None = None,
 ) -> FastAPI:
-    """Build the app on `settings`, with the graph opener, the engine and the Ollama check a caller brings or the real ones."""
+    """Build the app on `settings`, with the graph opener, the engine, the Ollama check and the cloud completer a caller brings or the real ones.
+
+    The completer left out is the real one on the process's settings: off
+    until its two settings and a key file are in place. Building it reads no
+    key file and looks up no name.
+    """
     if settings is None:
         settings = ApiSettings()
+    if cloud is None:
+        cloud = CloudCompleter(CloudSettings(data_dir=settings.data_dir))
     running = _Running()
     # Read by the lifespan at start-up, after the app is built and the page
     # is looked for, at the end of this function.
@@ -172,6 +215,11 @@ def create_app(
             running.graph = await stack.enter_async_context(open_graph(settings))
         except GraphError as error:
             LOGGER.warning("api.startup graph=%s", error.code)
+        # Said at start-up, so the owner learns before a question does that
+        # its tick would be refused; the server starts all the same.
+        health = cloud.state()
+        if health.state == "NOT_READY":
+            warn_cloud_not_ready(health, "startup")
         try:
             yield
         finally:
@@ -216,6 +264,7 @@ def create_app(
             version=__version__,
             ollama=ollama,
             graph=graph,
+            cloud=cloud_state(cloud.state()),
         )
 
     # The route counts the bytes it reads, so a body that declares no size, or
@@ -225,9 +274,17 @@ def create_app(
     async def answers(
         request: AnswerRequest, _media_type: None = Depends(json_only)
     ) -> Answered | Refused:
-        """Carry a validated question to the engine, and map what it answers to the wire."""
-        result = await ask(request.question, running, settings, engine, check_ollama)
-        return refused(result) if result.is_refused else answered(result)
+        """Carry a validated question to the engine, to the cloud when it is ticked, and map what it answers to the wire."""
+        result, model = await ask(
+            request.question,
+            running,
+            settings,
+            engine,
+            check_ollama,
+            cloud,
+            request.use_cloud,
+        )
+        return refused(result) if result.is_refused else answered(result, model)
 
     # The door has already found the caller holding the token, and nothing
     # of a body is read: a ticket is asked for, not described.

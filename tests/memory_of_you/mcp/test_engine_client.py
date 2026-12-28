@@ -103,8 +103,13 @@ def text_of(error: MoyError) -> str:
     return " ".join(part for part in (error.message, error.hint) if part)
 
 
+LOCAL = wire.ModelInfo(
+    kind="local", name="deepseek-r1:7b"
+)  # the model of every answer here
+
+
 def answered(text: str = "You moved in March 2025.") -> httpx.Response:
-    body = wire.Answered(answer=wire.AnswerBody(text=text, citations=[]))
+    body = wire.Answered(model=LOCAL, answer=wire.AnswerBody(text=text, citations=[]))
     return httpx.Response(200, json=body.model_dump())
 
 
@@ -274,7 +279,7 @@ def test_a_redirect_is_not_followed_and_is_not_an_answer(tmp_path):
             httpx.Response(
                 201,
                 json=wire.Answered(
-                    answer=wire.AnswerBody(text="Made.", citations=[])
+                    model=LOCAL, answer=wire.AnswerBody(text="Made.", citations=[])
                 ).model_dump(),
             ),
             id="a-201-with-an-answer",
@@ -318,7 +323,8 @@ def test_an_answer_comes_back_with_its_citations(tmp_path):
         httpx.Response(
             200,
             json=wire.Answered(
-                answer=wire.AnswerBody(text=ANSWER_TEXT, citations=[citation])
+                model=LOCAL,
+                answer=wire.AnswerBody(text=ANSWER_TEXT, citations=[citation]),
             ).model_dump(),
         )
     )

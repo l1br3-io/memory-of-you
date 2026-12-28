@@ -17,7 +17,7 @@ from memory_of_you.api.app import create_app
 from memory_of_you.api.settings import ApiSettings
 from memory_of_you.api.token import ensure_token, read_token
 from memory_of_you.ask import Answer
-from memory_of_you.graph import GraphError, GraphHealth, GraphSettings
+from memory_of_you.graph import CloudCompleter, GraphError, GraphHealth, GraphSettings
 from memory_of_you.ollama import check_ollama
 from memory_of_you.settings import AppSettings, ensure_data_dir
 from tests.memory_of_you.fakes.graph import FakeGraph
@@ -52,10 +52,11 @@ def envelope(response) -> dict:
 
 @pytest.fixture(autouse=True)
 def no_moy_variables(monkeypatch):
-    """No MOY_* variable leaks in from the shell."""
+    """No MOY_* variable leaks in from the shell, and the cloud's one warning per process is one per test."""
     for name in list(os.environ):
         if name.startswith("MOY_"):
             monkeypatch.delenv(name)
+    monkeypatch.setattr(app_module, "_not_ready_warned", False)
 
 
 class Graph(FakeGraph):
@@ -154,19 +155,23 @@ async def no_engine(question: str, graph: Graph, settings: ApiSettings) -> Answe
 
 
 class ScriptedEngine:
-    """The engine as a test scripts it: records each question, then returns `outcome` or raises it.
+    """The engine as a test scripts it: records each question and the graph it was handed, then returns `outcome` or raises it.
 
-    `calls` holds the questions it was asked, so a test can see it was not.
+    `calls` holds the questions it was asked, so a test can see it was not,
+    and `graphs` the graph for each, the app's own or one wrapped for the
+    cloud.
     """
 
     def __init__(self, outcome: Answer | Exception) -> None:
         self.outcome = outcome
         self.calls: list[str] = []
+        self.graphs: list[Graph] = []
 
     async def __call__(
         self, question: str, graph: Graph, settings: ApiSettings
     ) -> Answer:
         self.calls.append(question)
+        self.graphs.append(graph)
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -194,6 +199,7 @@ class Api:
         self.opener = GraphOpener(self.events)
         self.ollama = FakeOllama()
         self.engine = no_engine  # a test sets its own before `serving`
+        self.cloud: CloudCompleter | None = None  # left out, the app builds one
         self.clock = Clock()  # what every app built here tells its tickets the time by
 
     def prepare(self, settings: ApiSettings) -> None:
@@ -245,6 +251,7 @@ class Api:
             open_graph=self.opener,
             engine=self.engine,
             check_ollama=self.ollama.check,
+            cloud=self.cloud,
         )
         app.state.tickets.clock = self.clock
         return app

@@ -1,5 +1,6 @@
 """Tests for memory_of_you.api.app: the app factory, its lifespan, and a health check that reports each dependency."""
 
+import logging
 import time
 from pathlib import Path
 
@@ -15,9 +16,21 @@ from starlette.routing import Route
 from memory_of_you import __version__
 from memory_of_you.api.app import app, create_app
 from memory_of_you.api.settings import ApiSettings
-from tests.memory_of_you.api.conftest import BASE_URL, FakeOllama
+from memory_of_you.graph import cloud_key
+from memory_of_you.graph.cloud import CloudHealth
+from tests.memory_of_you.api.conftest import BASE_URL, FakeOllama, no_engine
+from tests.memory_of_you.fakes.cloud import (
+    HOST,
+    KEY,
+    MODEL,
+    FakeCompleter,
+    make_key,
+)
 
 BOTH_MODELS = ["deepseek-r1:7b", "nomic-embed-text"]
+APP_LOGGER = "memory_of_you.api.app"
+# What health says of a server with no cloud setting.
+CLOUD_OFF = {"state": "OFF", "model": None, "host": None, "missing": []}
 
 
 def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
@@ -30,6 +43,7 @@ def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
         "version": __version__,
         "ollama": {"state": "REACHABLE", "missingModels": []},
         "graph": {"state": "READY", "storageForm": "file"},
+        "cloud": CLOUD_OFF,
     }
 
 
@@ -69,6 +83,7 @@ def test_health_is_degraded_and_names_every_model_when_ollama_does_not_answer(
         "version": __version__,
         "ollama": {"state": "UNREACHABLE", "missingModels": BOTH_MODELS},
         "graph": {"state": "READY", "storageForm": "file"},
+        "cloud": CLOUD_OFF,
     }
 
 
@@ -100,6 +115,7 @@ def test_health_is_degraded_when_the_graph_failed_to_open_and_the_server_starts(
         "version": __version__,
         "ollama": {"state": "REACHABLE", "missingModels": []},
         "graph": {"state": "UNAVAILABLE", "storageForm": None},
+        "cloud": CLOUD_OFF,
     }
 
 
@@ -224,3 +240,117 @@ def test_the_test_client_sends_the_local_host_for_the_local_base_url():
 
     with TestClient(echo, base_url=BASE_URL) as client:
         assert client.get("/").json() == {"host": "127.0.0.1"}
+
+
+# ---- The cloud ----
+
+PATH_MARKER = "MARKER-path-9a6d"
+USER_MARKER = "MARKER-user-2e7f"
+READY_IN_THE_SHELL = {
+    "MOY_CLOUD_LLM_BASE_URL": f"https://{HOST}/{PATH_MARKER}/v1",
+    "MOY_CLOUD_LLM_MODEL": MODEL,
+}
+
+
+def app_lines(caplog) -> list[str]:
+    """What the app's own logger said, in order."""
+    return [
+        record.getMessage() for record in caplog.records if record.name == APP_LOGGER
+    ]
+
+
+def test_health_carries_the_clouds_state_and_never_changes_status(api):
+    api.cloud = FakeCompleter(
+        health=CloudHealth("NOT_READY", MODEL, HOST, ("base_url", "key"))
+    )
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "OK"
+    assert body["cloud"] == {
+        "state": "NOT_READY",
+        "model": MODEL,
+        "host": HOST,
+        "missing": ["base_url", "key"],
+    }
+
+
+@pytest.mark.parametrize(
+    "shell", [{}, READY_IN_THE_SHELL], ids=["the cloud is off", "the cloud is ready"]
+)
+def test_health_tells_no_secret(api, monkeypatch, shell):
+    for name, value in shell.items():
+        monkeypatch.setenv(name, value)
+    make_key(api.data_dir)
+
+    with api.serving() as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "OK"
+    assert KEY not in response.text
+    assert PATH_MARKER not in response.text
+    assert body["cloud"] == (
+        CLOUD_OFF
+        if not shell
+        else {"state": "READY", "model": MODEL, "host": HOST, "missing": []}
+    )
+
+
+def test_with_no_completer_given_the_app_builds_one_that_is_off_and_reads_no_key(
+    api, monkeypatch, caplog
+):
+    caplog.set_level(logging.WARNING)
+    monkeypatch.setattr(cloud_key, "_warned_rules", set())
+    app = create_app(
+        api.settings(),
+        open_graph=api.opener,
+        engine=no_engine,
+        check_ollama=api.ollama.check,
+    )
+
+    with api.serving(app=app) as client:
+        response = client.get("/api/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "OK"
+    assert body["cloud"] == CLOUD_OFF
+    # No key file is there: a read would be warned of once, and none was.
+    assert "cloud.key_file" not in caplog.text
+
+
+def test_start_up_warns_once_when_the_cloud_is_not_ready_naming_what_is_missing_and_no_value(
+    api, monkeypatch, caplog
+):
+    caplog.set_level(logging.WARNING)
+    # A base URL that breaks its rule, holding a sentinel in its user part and
+    # one in its path; the model is set; there is no key file.
+    monkeypatch.setenv(
+        "MOY_CLOUD_LLM_BASE_URL", f"https://{USER_MARKER}@{HOST}/{PATH_MARKER}/v1"
+    )
+    monkeypatch.setenv("MOY_CLOUD_LLM_MODEL", MODEL)
+
+    with api.serving():
+        pass
+    with api.serving():  # a second start-up in the same process
+        pass
+
+    cloud_lines = [line for line in app_lines(caplog) if "cloud" in line]
+    assert cloud_lines == ["api.startup cloud=NOT_READY missing=base_url,key"]
+    assert USER_MARKER not in caplog.text
+    assert PATH_MARKER not in caplog.text
+    assert MODEL not in "\n".join(cloud_lines)
+
+
+def test_start_up_says_nothing_of_a_cloud_that_is_ready_or_off(api, caplog):
+    caplog.set_level(logging.WARNING)
+
+    with api.serving():
+        pass
+
+    assert [line for line in app_lines(caplog) if "cloud" in line] == []

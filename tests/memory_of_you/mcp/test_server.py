@@ -149,7 +149,10 @@ def cited(excerpt: str = EXCERPT) -> wire.Citation:
 
 def responded(text: str = ANSWER, citations: list[wire.Citation] | None = None):
     """A `200` with an answer, as the API serializes one: a JSON body, a time as ISO text."""
-    body = wire.Answered(answer=wire.AnswerBody(text=text, citations=citations or []))
+    body = wire.Answered(
+        model=wire.ModelInfo(kind="local", name="deepseek-r1:7b"),
+        answer=wire.AnswerBody(text=text, citations=citations or []),
+    )
     return httpx.Response(200, json=body.model_dump(mode="json"))
 
 
