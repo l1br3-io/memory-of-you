@@ -1,14 +1,26 @@
 """Tests for memory_of_you.guard, the process guard and the one call that readies a process."""
 
+import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
-from memory_of_you.guard import host_is_allowed
+from memory_of_you.guard import (
+    Admission,
+    GuardError,
+    _hook,
+    admit,
+    current_admission,
+    host_is_allowed,
+)
 
 OLLAMA_HOST = "ollama.lan"
 
@@ -285,3 +297,169 @@ def test_prepare_process_sets_up_logging_and_installs_the_guard(prepared):
 def test_a_second_prepare_process_adds_no_handler_and_no_guard(prepared):
     assert prepared["second"]["handlers"] == 1
     assert prepared["second"]["hooks"] == 1
+
+
+# The guard's one door (cloud-llm): what an admission lets through, called on
+# the hook as a function. Made-up arguments, so no socket is made and no
+# lookup is sent, and the guard is still never installed in this process.
+CLOUD_HOST = "cloud.example"
+PINNED = "192.0.2.9"
+PINNED_V6 = "2606:4700::6810:84e5"
+NEXT_TO_PINNED = "192.0.2.10"
+
+
+@contextmanager
+def admitted(*addresses: str):
+    """An admission of the cloud host with the addresses pinned, as the completer opens it."""
+    with admit(CLOUD_HOST) as pin:
+        pin(addresses)
+        yield
+
+
+def lookup_of(host: str) -> tuple[str, tuple, str]:
+    return ("socket.getaddrinfo", (host, 443, 0, socket.SOCK_STREAM, 6), OLLAMA_HOST)
+
+
+def connect_to(address: str) -> tuple[str, tuple, str]:
+    sock = SimpleNamespace(family=socket.AF_INET)
+    return ("socket.connect", (sock, (address, 443)), OLLAMA_HOST)
+
+
+def test_with_an_admission_the_hosts_name_and_a_pinned_address_pass_and_nothing_else():
+    with admitted(PINNED, PINNED_V6):
+        admission = current_admission()
+        assert host_is_allowed(CLOUD_HOST, OLLAMA_HOST, admission)
+        assert host_is_allowed("Cloud.Example", OLLAMA_HOST, admission)
+        assert host_is_allowed(PINNED, OLLAMA_HOST, admission)
+        assert host_is_allowed(PINNED_V6, OLLAMA_HOST, admission)
+        # An address next to a pinned one, and another name.
+        assert not host_is_allowed(NEXT_TO_PINNED, OLLAMA_HOST, admission)
+        assert not host_is_allowed("other.example", OLLAMA_HOST, admission)
+        # As before.
+        for host in [None, "", "localhost", "127.0.0.1", "::1", OLLAMA_HOST]:
+            assert host_is_allowed(host, OLLAMA_HOST, admission), host
+        # The admission left out: the door is not open to the caller who omits it.
+        assert not host_is_allowed(CLOUD_HOST, OLLAMA_HOST)
+        assert not host_is_allowed(PINNED, OLLAMA_HOST)
+
+    # Outside the block the guard is what it was.
+    assert not host_is_allowed(CLOUD_HOST, OLLAMA_HOST)
+    assert not host_is_allowed(PINNED, OLLAMA_HOST)
+    assert current_admission() is None
+
+
+def test_the_hook_lets_through_the_admitted_name_and_the_pinned_addresses_only():
+    with pytest.raises(GuardError):
+        _hook(*lookup_of(CLOUD_HOST))
+    with pytest.raises(GuardError):
+        _hook(*connect_to(PINNED))
+
+    with admit(CLOUD_HOST):
+        _hook(*lookup_of(CLOUD_HOST))
+        # Pinned in the block, so empty until then.
+        with pytest.raises(GuardError):
+            _hook(*connect_to(PINNED))
+    assert current_admission() is None
+
+    with admitted(PINNED):
+        _hook(*lookup_of(CLOUD_HOST))
+        _hook(*lookup_of("CLOUD.EXAMPLE"))
+        _hook(*connect_to(PINNED))
+        _hook(*lookup_of("localhost"))
+        _hook(*lookup_of(OLLAMA_HOST))
+        _hook(*connect_to("127.0.0.1"))
+        for made_up in [
+            connect_to(NEXT_TO_PINNED),
+            connect_to(PINNED_V6),
+            lookup_of("other.example"),
+            lookup_of("cloud.example.evil.com"),
+        ]:
+            with pytest.raises(GuardError) as refused:
+                _hook(*made_up)
+            assert refused.value.code == "NON_LOOPBACK_REFUSED"
+    assert current_admission() is None
+
+    with pytest.raises(GuardError):
+        _hook(*lookup_of(CLOUD_HOST))
+    with pytest.raises(GuardError):
+        _hook(*connect_to(PINNED))
+
+
+def open_a_block(host: str) -> None:
+    """Open an admission of `host` and leave it at once."""
+    with admit(host):
+        pass
+
+
+def test_two_admissions_at_once_are_refused_and_the_first_stays_open():
+    with pytest.raises(RuntimeError), admit(CLOUD_HOST):
+        open_a_block(CLOUD_HOST)
+    assert current_admission() is None
+
+    def another_is_refused() -> Admission | None:
+        with pytest.raises(RuntimeError):
+            open_a_block("other.example")
+        return current_admission()
+
+    with admit(CLOUD_HOST):
+        assert another_is_refused() == Admission(CLOUD_HOST, frozenset())
+    assert current_admission() is None
+
+
+def test_the_admission_closes_on_a_return_an_exception_and_a_cancellation():
+    def returns_from_the_block() -> str:
+        with admit(CLOUD_HOST):
+            return "returned"
+
+    assert returns_from_the_block() == "returned"
+    assert current_admission() is None
+
+    def raises_from_the_block() -> None:
+        with admit(CLOUD_HOST):
+            raise ValueError("inside the block")
+
+    with pytest.raises(ValueError, match="inside the block"):
+        raises_from_the_block()
+    assert current_admission() is None
+
+    async def cancelled_while_open() -> None:
+        entered = asyncio.Event()
+
+        async def hangs() -> None:
+            with admit(CLOUD_HOST):
+                entered.set()
+                await asyncio.sleep(10)
+
+        task = asyncio.create_task(hangs())
+        await entered.wait()
+        assert current_admission() == Admission(CLOUD_HOST, frozenset())
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancelled_while_open())
+    assert current_admission() is None
+
+
+def test_addresses_are_pinned_as_addresses_and_not_as_text():
+    with admit("Cloud.Example") as pin:
+        # A scope id is dropped, a mapped address is the address it maps to,
+        # and what does not parse pins nothing.
+        pin([f"{PINNED}%eth0", "not-an-address", PINNED_V6, "::ffff:192.0.2.10"])
+        pin(["fe80::1%eth0"])
+        admission = current_admission()
+        assert admission.host == CLOUD_HOST
+        assert admission.addresses == frozenset(
+            ipaddress.ip_address(text)
+            for text in [PINNED, PINNED_V6, NEXT_TO_PINNED, "fe80::1"]
+        )
+        assert host_is_allowed("fe80::1", OLLAMA_HOST, admission)
+        assert host_is_allowed("fe80::1%wlan0", OLLAMA_HOST, admission)
+        assert host_is_allowed("::ffff:192.0.2.10", OLLAMA_HOST, admission)
+        assert not host_is_allowed("fe80::2", OLLAMA_HOST, admission)
+    assert current_admission() is None
+
+    # The block has ended: what it yielded pins nothing any more.
+    with pytest.raises(RuntimeError):
+        pin([PINNED])
+    assert current_admission() is None
