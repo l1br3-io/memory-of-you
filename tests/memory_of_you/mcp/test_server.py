@@ -13,6 +13,7 @@ import pytest
 from mcp import Client
 from mcp.server import MCPServer
 
+from memory_of_you.logging_setup import setup_logging
 from memory_of_you.mcp import wire
 from memory_of_you.mcp.server import (
     FAILED_TEXT,
@@ -23,6 +24,7 @@ from memory_of_you.mcp.server import (
     build_server,
 )
 from memory_of_you.mcp.settings import McpSettings
+from memory_of_you.settings import AppSettings
 
 SERVER = "http://127.0.0.1:8000"
 TOKEN = "made-up-token-for-tests-0123456789"
@@ -573,3 +575,131 @@ def test_nothing_is_written_under_the_data_directory_or_the_working_directory(
     in_memory(build(Standing(answer), data_dir), scenario)
     assert listing() == before
     assert [path.name for path in working.iterdir()] == []
+
+
+# ---- The sentinel over the whole module ----
+
+CONTENT = "SENTINEL-content-7e1a"  # one marker, put in the question, the answer, an excerpt and the token
+HELD = (
+    "graphiti_core",
+    "openai",
+    "httpx",
+    "httpcore",
+    "httpx2",
+    "httpcore2",
+    "uvicorn.access",
+    "mcp",
+)
+
+
+@pytest.fixture
+def logging_as_the_command_sets_it_up():
+    """The real `setup_logging`, for the test to call itself: a handler made while pytest sets a test up writes to a stream pytest has closed by the time the test runs. The process's logging is put back after."""
+    root = logging.getLogger()
+    handlers_before = root.handlers[:]
+    level_before = root.level
+    before = [
+        (name, logging.getLogger(name).level, logging.getLogger(name).propagate)
+        for name in HELD
+    ]
+    yield setup_logging
+    for handler in root.handlers[:]:
+        if handler not in handlers_before:
+            root.removeHandler(handler)
+    root.setLevel(level_before)
+    for name, level, propagate in before:
+        logging.getLogger(name).setLevel(level)
+        logging.getLogger(name).propagate = propagate
+
+
+@pytest.mark.parametrize(
+    ("name", "level"),
+    [("INFO", logging.INFO), ("DEBUG", logging.DEBUG)],
+    ids=["INFO", "DEBUG"],
+)
+def test_no_log_record_holds_the_question_the_answer_an_excerpt_or_the_token(
+    tmp_path, caplog, logging_as_the_command_sets_it_up, name, level
+):
+    """The sentinel over the whole module, in memory, under the logging `moy-mcp` sets up: every outcome the tool gives, with the marker in each content that path holds, at INFO and again at DEBUG.
+
+    The server's own message is one of them. The SDK writes a failed call's whole text at INFO, and that text holds the message; only the hold on `mcp` keeps the line from the log.
+    """
+    logging_as_the_command_sets_it_up(AppSettings(log_level=name))
+    token_file(tmp_path, token=f"made-up-token-{CONTENT}")
+    paths = {
+        "answered": (
+            f"Where did I work, {CONTENT}?",
+            Standing(
+                always(
+                    responded(
+                        text=f"You moved in March 2025. {CONTENT}",
+                        citations=[cited(f"First day at the new job {CONTENT}")],
+                    )
+                )
+            ),
+            False,
+        ),
+        "refused": (QUESTION, Standing(always(refused())), False),
+        "the server's own failure": (
+            QUESTION,
+            Standing(
+                always(
+                    envelope(
+                        503, "OLLAMA_UNREACHABLE", f"Ollama cannot answer. {CONTENT}"
+                    )
+                )
+            ),
+            True,
+        ),
+        "a body that is not JSON": (
+            QUESTION,
+            Standing(always(httpx.Response(200, text=CONTENT))),
+            True,
+        ),
+        "an envelope out of its bounds": (
+            QUESTION,
+            Standing(
+                always(
+                    httpx.Response(
+                        503, json={"error": {"code": CONTENT, "message": "No model."}}
+                    )
+                )
+            ),
+            True,
+        ),
+        "oversized": (QUESTION, Standing(always(responded(text=CONTENT * 400))), True),
+        "out of range": (CONTENT * 40, Standing(), True),
+        "a crash": (QUESTION, Standing(raising(RuntimeError(CONTENT))), True),
+    }
+    records = {
+        "answered": "ask outcome=answered citations=1",
+        "refused": "ask outcome=refused reason=NOT_IN_HISTORY",
+        "the server's own failure": "ask outcome=failed code=OLLAMA_UNREACHABLE",
+        "a body that is not JSON": "ask outcome=failed code=UNREADABLE_ANSWER",
+        "an envelope out of its bounds": "ask outcome=failed code=UNREADABLE_ANSWER",
+        "oversized": "ask outcome=failed code=OVERSIZED_ANSWER",
+        "out of range": "ask outcome=failed code=QUESTION_OUT_OF_RANGE",
+        "token unreadable": "ask outcome=failed code=TOKEN_UNREADABLE",
+        "a crash": "ask_failed exception=RuntimeError",
+    }
+
+    errors = {}
+    with caplog.at_level(level):
+        for path, (question, standing, _) in paths.items():
+            errors[path] = one_call(build(standing, tmp_path), question).is_error
+        # The one path where the token itself is the content: a token with a space.
+        token_file(tmp_path, token=f"{CONTENT} with a space")
+        errors["token unreadable"] = one_call(build(Standing(), tmp_path)).is_error
+
+    assert errors == {path: expected for path, (_, _, expected) in paths.items()} | {
+        "token unreadable": True
+    }
+    ours = [
+        record.getMessage() for record in caplog.records if record.name == LOGGER_NAME
+    ]
+    assert sorted(ours) == sorted(records.values())
+    assert all(record.exc_info is None for record in caplog.records)
+    assert CONTENT not in caplog.text
+    # The hold was in effect while the calls were made: no record of the SDK
+    # reached a handler, at either level.
+    assert not any(record.name.startswith("mcp.") for record in caplog.records)
