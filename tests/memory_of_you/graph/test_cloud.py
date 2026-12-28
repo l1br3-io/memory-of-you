@@ -1,85 +1,38 @@
-"""Tests for memory_of_you.graph.cloud: the cloud completer, its state, its one call and what the request holds."""
+"""Tests for memory_of_you.graph.cloud: the cloud completer's state, and what its one request holds."""
 
 import asyncio
+import json
 import logging
-import os
 import socket
 from dataclasses import asdict
-from pathlib import Path
 
 import pytest
-from pydantic import BaseModel
 
-from memory_of_you.graph import cloud_key
+from memory_of_you.ask.settings import AskSettings
 from memory_of_you.graph.cloud import (
-    CloudCompleter,
+    ALLOWED_HEADERS,
+    CLOUD_TIMEOUT_SECONDS,
     CloudHealth,
     CloudSettings,
     resolve,
     split_base_url,
 )
-from memory_of_you.graph.cloud_key import (
-    KEY_FILE_NAME,
-    KeyFileError,
-    key_file,
-    read_key,
+from memory_of_you.graph.cloud_key import KEY_FILE_NAME, KeyFileError, read_key
+from tests.memory_of_you.fakes.cloud import (
+    BASE_URL,
+    HOST,
+    KEY,
+    LOCAL_MODEL,
+    MESSAGES,
+    MODEL,
+    QUESTION,
+    Draft,
+    ask,
+    completer,
+    make_key,
 )
-from tests.memory_of_you.graph.test_cloud_premises import Transport
 
-LOGGER = "memory_of_you.graph.cloud"
-KEY = "MARKER-key-9c2e"
 PATH_MARKER = "MARKER-path-4b7d"
-HOST = "cloud.example"
-BASE_URL = f"https://{HOST}/v1"
-MODEL = "cloud-model"
-
-
-@pytest.fixture(autouse=True)
-def no_cloud_variable_from_the_shell(monkeypatch):
-    for name in list(os.environ):
-        if name.startswith("MOY_CLOUD_LLM_"):
-            monkeypatch.delenv(name)
-    # The once-per-process warnings of the key reader start over for each test.
-    monkeypatch.setattr(cloud_key, "_warned_rules", set())
-    monkeypatch.setattr(cloud_key, "_mode_warned", False)
-
-
-class Draft(BaseModel):
-    answer: str
-
-
-class FakeResolve:
-    """Stands in for the module's own name lookup and records what it was asked."""
-
-    def __init__(self, addresses=frozenset({"192.0.2.9"})) -> None:
-        self.addresses = addresses
-        self.calls: list[tuple[str, int]] = []
-
-    async def __call__(self, host: str, port: int) -> frozenset[str]:
-        self.calls.append((host, port))
-        return self.addresses
-
-
-def make_key(data_dir: Path, content: str = KEY) -> Path:
-    path = key_file(data_dir)
-    path.write_text(content, encoding="ascii")
-    path.chmod(0o600)
-    return path
-
-
-def completer(
-    data_dir: Path, **settings
-) -> tuple[CloudCompleter, Transport, FakeResolve]:
-    """A completer on a transport that answers, a name lookup that answers and the real key reader."""
-    transport = Transport()
-    resolve_ = FakeResolve()
-    built = CloudCompleter(
-        CloudSettings(data_dir=data_dir, **settings),
-        read_key=read_key,
-        resolve=resolve_,
-        transport=transport.transport,
-    )
-    return built, transport, resolve_
 
 
 def warned(caplog) -> list[str]:
@@ -265,13 +218,8 @@ def test_an_unexpected_failure_in_state_is_not_ready_and_never_raises(tmp_path, 
         raise RuntimeError("a failure no rule foresaw")
 
     make_key(tmp_path)
-    built = CloudCompleter(
-        CloudSettings(
-            data_dir=tmp_path, cloud_llm_base_url=BASE_URL, cloud_llm_model=MODEL
-        ),
-        read_key=exploding,
-        resolve=FakeResolve(),
-        transport=Transport().transport,
+    built, _, _ = completer(
+        tmp_path, read=exploding, cloud_llm_base_url=BASE_URL, cloud_llm_model=MODEL
     )
     with caplog.at_level(logging.WARNING):
         health = built.state()
@@ -384,3 +332,100 @@ def test_resolve_raises_the_system_error_when_the_name_does_not_resolve(monkeypa
 
     with pytest.raises(OSError):
         asyncio.run(resolve("nowhere.example", 443))
+
+
+# ---- What the request holds: Premise 1 ----
+
+
+def test_premise_1_the_request_as_the_transport_receives_it(tmp_path):
+    make_key(tmp_path)
+    built, transport, _ = completer(
+        tmp_path, cloud_llm_base_url=BASE_URL, cloud_llm_model=MODEL
+    )
+
+    asyncio.run(ask(built))
+
+    assert len(transport.requests) == 1
+    request = transport.requests[0]
+    assert request.method == "POST"
+    assert str(request.url) == f"{BASE_URL}/chat/completions"
+    # A key this spec does not list means the list of what leaves is wrong.
+    body = transport.body()
+    assert set(body) == {
+        "model",
+        "messages",
+        "max_tokens",
+        "response_format",
+        "temperature",
+    }
+    assert body["model"] == MODEL
+    assert body["max_tokens"] == 77
+    assert body["temperature"] == 1
+    assert [message["role"] for message in body["messages"]] == ["system", "user"]
+    # The second message is the question as it was given; the first is the
+    # system text with Graphiti's sentence added under it.
+    assert body["messages"][1]["content"] == QUESTION
+    assert body["messages"][0]["content"].startswith(MESSAGES[0][1])
+    assert body["messages"][0]["content"] != MESSAGES[0][1]
+    assert body["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {"name": "Draft", "schema": Draft.model_json_schema()},
+    }
+
+
+def test_in_json_object_mode_the_schema_travels_in_the_second_message(tmp_path):
+    make_key(tmp_path)
+    built, transport, _ = completer(
+        tmp_path,
+        cloud_llm_base_url=BASE_URL,
+        cloud_llm_model=MODEL,
+        cloud_llm_output="json_object",
+    )
+
+    asyncio.run(ask(built))
+
+    body = transport.body()
+    assert body["response_format"] == {"type": "json_object"}
+    second = body["messages"][1]["content"]
+    assert second.startswith(QUESTION)
+    assert "Draft" not in body["messages"][0]["content"]
+    assert json.dumps(Draft.model_json_schema()) in second
+
+
+def test_the_request_carries_the_allowed_headers_only_and_the_cloud_timeout(tmp_path):
+    make_key(tmp_path)
+    built, transport, _ = completer(
+        tmp_path, cloud_llm_base_url=BASE_URL, cloud_llm_model=MODEL
+    )
+
+    asyncio.run(ask(built))
+
+    request = transport.requests[0]
+    assert set(request.headers) <= ALLOWED_HEADERS
+    assert request.headers["authorization"] == f"Bearer {KEY}"
+    bound = CLOUD_TIMEOUT_SECONDS
+    assert request.extensions["timeout"] == {
+        "connect": bound,
+        "read": bound,
+        "write": bound,
+        "pool": bound,
+    }
+
+
+def test_the_local_models_name_is_left_at_the_completer_and_never_sent(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MOY_ANSWER_MODEL", LOCAL_MODEL)
+    # The engine hands complete_json the name it reads from this variable.
+    engine_model = AskSettings().answer_model
+    assert engine_model == LOCAL_MODEL
+    make_key(tmp_path)
+    built, transport, _ = completer(
+        tmp_path, cloud_llm_base_url=BASE_URL, cloud_llm_model=MODEL
+    )
+
+    asyncio.run(built.complete_json(MESSAGES, Draft, model=engine_model, max_tokens=77))
+
+    assert transport.body()["model"] == MODEL
+    for request in transport.requests:
+        assert LOCAL_MODEL not in request.content.decode()
