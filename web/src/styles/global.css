@@ -76,7 +76,7 @@ h2 {
   font-weight: var(--weight-semibold);
 }
 
-.question-form input {
+.question-form > input {
   grid-column: 1;
   min-width: 0;
   padding: var(--space-8) var(--space-12);
@@ -99,7 +99,7 @@ h2 {
   cursor: pointer;
 }
 
-.question-form input:disabled,
+.question-form > input:disabled,
 .question-form button:disabled {
   color: var(--color-text-muted);
   background-color: var(--color-page);
@@ -112,6 +112,39 @@ h2 {
   margin: 0;
   font-size: var(--text-14);
   color: var(--color-error);
+}
+
+/* The cloud's box, a row of its own under the field and its button, shown
+   only while health says the cloud is ready: the box and what it is called
+   on one line, the one line under it. */
+.cloud-box {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-8) var(--space-12);
+  padding: var(--space-12);
+  font-size: var(--text-14);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-small);
+}
+
+.cloud-box input {
+  width: var(--text-16);
+  height: var(--text-16);
+  margin: var(--space-4) 0 0;
+  accent-color: var(--color-accent);
+}
+
+.question-form .cloud-box label {
+  grid-column: 2;
+  font-weight: var(--weight-regular);
+}
+
+.cloud-box-line {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--color-text-muted);
 }
 
 /* The page without its caller token: one sentence where the form is. */

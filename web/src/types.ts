@@ -27,9 +27,17 @@ export interface Refusal {
   text: string
 }
 
+// Which model answered: the one on this machine, or the cloud model the owner
+// ticked for this question.
+export interface ModelInfo {
+  kind: 'local' | 'cloud'
+  name: string
+}
+
 // The two success shapes of POST /api/answers, told apart by `status`.
 export interface Answered {
   status: 'ANSWERED'
+  model: ModelInfo
   answer: AnswerBody
 }
 
@@ -47,12 +55,27 @@ export interface ApiError {
 
 export type OllamaState = 'REACHABLE' | 'UNREACHABLE' | 'MISSING_MODELS'
 export type GraphState = 'READY' | 'UNAVAILABLE'
+export type CloudState = 'OFF' | 'NOT_READY' | 'READY'
+
+// The cloud as health reports it. READY names the model and the host a ticked
+// question goes to; the other two may not, and NOT_READY says what is missing.
+export type CloudHealth =
+  | { state: 'OFF' | 'NOT_READY'; model: string | null; host: string | null; missing: string[] }
+  | { state: 'READY'; model: string; host: string; missing: string[] }
+
+// The cloud a tick can have: health said it is ready, and named it.
+export interface ReadyCloud {
+  model: string
+  host: string
+}
 
 interface HealthBody {
   version: string
   ollama: { state: OllamaState; missingModels: string[] }
   // storageForm is null when the graph did not open.
   graph: { state: GraphState; storageForm: string | null }
+  // Reported as it is, and never part of what decides status.
+  cloud: CloudHealth
 }
 
 // GET /api/health, always 200. DEGRADED when Ollama is not REACHABLE or the
@@ -80,7 +103,7 @@ export type Failure =
   | { kind: 'unreadable' }
 
 export type AskResult =
-  | { kind: 'answered'; answer: AnswerBody }
+  | { kind: 'answered'; model: ModelInfo; answer: AnswerBody }
   | { kind: 'refused'; refusal: Refusal }
   | Failure
 

@@ -6,7 +6,7 @@ import { QuestionForm } from './components/QuestionForm'
 import { RefusalView } from './components/RefusalView'
 import { StatusBanner, type Status } from './components/StatusBanner'
 import { openSession, sessionAtLoad, type Session } from './session'
-import type { AnswerBody, AskResult, Failure, HealthResult, Refusal } from './types'
+import type { AnswerBody, AskResult, Failure, HealthResult, ReadyCloud, Refusal } from './types'
 
 // The server takes 1 to 500 characters, after trimming. The form holds to it;
 // this stands behind it for a value that arrives another way.
@@ -47,16 +47,29 @@ function bannerOf(result: HealthResult): Status | null {
   return result.health.status === 'DEGRADED' ? { kind: 'degraded', health: result.health } : null
 }
 
+// The cloud a tick can have, from a read of health: ready, or nothing. A read
+// that failed says nothing, and then there is no box.
+function cloudOf(result: HealthResult): ReadyCloud | null {
+  if (result.kind !== 'health') return null
+  const { cloud } = result.health
+  return cloud.state === 'READY' ? { model: cloud.model, host: cloud.host } : null
+}
+
 export default function App() {
   // Known at the first render, and without a request: with a ticket in the
   // address the page is opening; with a token in the tab, it is open.
   const [access, setAccess] = useState<Access>(sessionAtLoad)
   const [screen, setScreen] = useState<Screen>({ state: 'idle' })
   const [banner, setBanner] = useState<Status | null>(null)
+  // The cloud as the last read of health said it: ready, and then the form
+  // shows its box, or nothing. Known only once the page is open.
+  const [cloud, setCloud] = useState<ReadyCloud | null>(null)
   // Each submission takes a number. A reply is shown only while its number is
   // the latest, so a slow reply to an older question is ignored.
   const latest = useRef(0)
   const lastQuestion = useRef('')
+  // The tick the last question was asked with, for asking it again.
+  const lastUseCloud = useRef(false)
   const result = useRef<HTMLDivElement>(null)
   // The one trade of the page. Development mounts the page twice (StrictMode,
   // in main.tsx), and a ticket is redeemed once: a second trade would be
@@ -72,11 +85,15 @@ export default function App() {
   }, [access])
 
   // A read of the dependencies, and what it does to the page: UNAUTHORIZED
-  // locks it, and otherwise the banner is the reply's.
+  // locks it, and otherwise the banner is the reply's and so is the cloud's
+  // box, there when the reply says the cloud is ready and not otherwise.
   function readHealth() {
     void checkHealth().then((health) => {
       if (unauthorized(health)) setAccess('locked')
-      else setBanner(bannerOf(health))
+      else {
+        setBanner(bannerOf(health))
+        setCloud(cloudOf(health))
+      }
     })
   }
 
@@ -87,14 +104,15 @@ export default function App() {
     if (access === 'open') readHealth()
   }, [access])
 
-  async function ask(value: string) {
+  async function ask(value: string, useCloud: boolean) {
     const question = value.trim()
     if (question.length === 0 || question.length > LIMIT) return
     const number = ++latest.current
     lastQuestion.current = question
+    lastUseCloud.current = useCloud
     setScreen({ state: 'asking' })
 
-    const reply = await postQuestion(question)
+    const reply = await postQuestion(question, useCloud)
     if (number !== latest.current) return
     if (unauthorized(reply)) {
       setAccess('locked')
@@ -122,8 +140,9 @@ export default function App() {
           <StatusBanner status={banner} onRetry={readHealth} />
           <QuestionForm
             asking={asking}
-            onSubmit={(question) => {
-              void ask(question)
+            cloud={cloud}
+            onSubmit={(question, useCloud) => {
+              void ask(question, useCloud)
             }}
           />
           <div
@@ -140,7 +159,7 @@ export default function App() {
               <RefusalView
                 refusal={screen.refusal}
                 onRetry={() => {
-                  void ask(lastQuestion.current)
+                  void ask(lastQuestion.current, lastUseCloud.current)
                 }}
               />
             )}

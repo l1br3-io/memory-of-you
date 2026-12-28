@@ -20,6 +20,7 @@ function degraded(overrides: Partial<Degraded> = {}): Degraded {
     version: '0.1.0',
     ollama: { state: 'REACHABLE', missingModels: [] },
     graph: { state: 'READY', storageForm: 'file' },
+    cloud: { state: 'OFF', model: null, host: null, missing: [] },
     ...overrides,
   }
 }

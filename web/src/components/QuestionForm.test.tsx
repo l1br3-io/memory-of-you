@@ -1,12 +1,17 @@
 import { fireEvent, render, screen } from '@testing-library/react'
+import type { ReadyCloud } from '../types'
 import { QuestionForm } from './QuestionForm'
 
 const LABEL = 'Your question'
 const MESSAGE = 'Enter a question of 1 to 500 characters.'
+const CLOUD: ReadyCloud = { model: 'cloud-model', host: 'cloud.example' }
+const CLOUD_LABEL = 'Answer with the cloud model (cloud-model at cloud.example)'
+const CLOUD_LINE =
+  'The question and the matching messages go to that address. Leave it unchecked and nothing leaves this machine.'
 
-function setup(asking = false) {
+function setup(asking = false, cloud: ReadyCloud | null = null) {
   const onSubmit = vi.fn()
-  render(<QuestionForm asking={asking} onSubmit={onSubmit} />)
+  const rendered = render(<QuestionForm asking={asking} cloud={cloud} onSubmit={onSubmit} />)
   const field = screen.getByRole<HTMLInputElement>('textbox', { name: LABEL })
   if (!field.form) throw new Error('the field is not inside a form')
   return {
@@ -14,7 +19,12 @@ function setup(asking = false) {
     field,
     form: field.form,
     button: screen.getByRole<HTMLButtonElement>('button', { name: 'Ask' }),
+    ...rendered,
   }
+}
+
+function box(): HTMLInputElement | null {
+  return screen.queryByRole<HTMLInputElement>('checkbox', { name: CLOUD_LABEL })
 }
 
 test('the field is named by its own label', () => {
@@ -36,7 +46,7 @@ test('the Ask button sends the question, trimmed, once', () => {
   fireEvent.change(field, { target: { value: '  When did Anna move to Lisbon?  ' } })
   fireEvent.click(button)
 
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?')
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?', false)
 })
 
 test('a question of exactly 500 characters is sent', () => {
@@ -46,7 +56,7 @@ test('a question of exactly 500 characters is sent', () => {
   fireEvent.change(field, { target: { value: question } })
   fireEvent.click(button)
 
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(question)
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith(question, false)
 })
 
 // A browser submits a form with a submit button when Enter is pressed in one
@@ -57,7 +67,7 @@ test('a submit event, which is what Enter in the field produces, sends the quest
   fireEvent.change(field, { target: { value: 'When did Anna move to Lisbon?' } })
   fireEvent.submit(form)
 
-  expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?')
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?', false)
 })
 
 test.each([
@@ -103,4 +113,76 @@ test('nothing can be typed or asked while the page waits for an answer', () => {
   fireEvent.submit(form)
 
   expect(onSubmit).not.toHaveBeenCalled()
+})
+
+// ---- The cloud's box ----
+
+test('there is no box while no cloud is ready', () => {
+  setup()
+
+  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+})
+
+test('with a ready cloud the box is there, unchecked, named as the cloud is, and its line is tied to it', () => {
+  setup(false, CLOUD)
+
+  const tick = box()
+  if (tick === null) throw new Error('the box is not on the page')
+  expect(tick).toHaveAttribute('type', 'checkbox')
+  expect(tick).not.toBeChecked()
+  expect(tick.labels).toHaveLength(1)
+  expect(tick.labels?.[0]).toHaveTextContent(CLOUD_LABEL)
+  expect(tick).toBeEnabled()
+  const describedBy = tick.getAttribute('aria-describedby')
+  expect(describedBy).not.toBeNull()
+  expect(document.getElementById(describedBy ?? '')).toHaveTextContent(CLOUD_LINE)
+})
+
+test('the box ticked, the question is sent with the tick; unticked, without it', () => {
+  const { onSubmit, field, button } = setup(false, CLOUD)
+  fireEvent.change(field, { target: { value: 'When did Anna move to Lisbon?' } })
+  const tick = box()
+  if (tick === null) throw new Error('the box is not on the page')
+
+  fireEvent.click(tick)
+  expect(tick).toBeChecked()
+  fireEvent.click(button)
+  expect(onSubmit).toHaveBeenLastCalledWith('When did Anna move to Lisbon?', true)
+
+  fireEvent.click(tick)
+  expect(tick).not.toBeChecked()
+  fireEvent.click(button)
+  expect(onSubmit).toHaveBeenLastCalledWith('When did Anna move to Lisbon?', false)
+})
+
+test('the box cannot be changed while the page waits for an answer', () => {
+  const { onSubmit, form } = setup(true, CLOUD)
+  const tick = box()
+  if (tick === null) throw new Error('the box is not on the page')
+
+  expect(tick).toBeDisabled()
+  fireEvent.submit(form)
+
+  expect(tick).not.toBeChecked()
+  expect(onSubmit).not.toHaveBeenCalled()
+})
+
+test('a box taken away, by a later read of health, sends no tick', () => {
+  const { onSubmit, field, button, rerender } = setup(false, CLOUD)
+  fireEvent.change(field, { target: { value: 'When did Anna move to Lisbon?' } })
+  const tick = box()
+  if (tick === null) throw new Error('the box is not on the page')
+  fireEvent.click(tick)
+
+  rerender(<QuestionForm asking={false} cloud={null} onSubmit={onSubmit} />)
+
+  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  fireEvent.click(button)
+  expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?', false)
+
+  // Back again, the box is as at a load: unchecked.
+  rerender(<QuestionForm asking={false} cloud={CLOUD} onSubmit={onSubmit} />)
+  const back = box()
+  if (back === null) throw new Error('the box is not back on the page')
+  expect(back).not.toBeChecked()
 })

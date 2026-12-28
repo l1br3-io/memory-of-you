@@ -3,12 +3,26 @@ import { TOKEN_KEY } from './session'
 
 const QUESTION = 'When did Anna move to Lisbon?'
 const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
+const LOCAL = { kind: 'local', name: 'deepseek-r1:7b' }
+const CLOUD = { kind: 'cloud', name: 'cloud-model' }
+// The cloud as health reports it, each way it can be.
+const CLOUD_OFF = { state: 'OFF', model: null, host: null, missing: [] }
+const CLOUD_NOT_READY = { state: 'NOT_READY', model: 'cloud-model', host: 'cloud.example', missing: ['key'] }
+const CLOUD_READY = { state: 'READY', model: 'cloud-model', host: 'cloud.example', missing: [] }
+const HEALTH = {
+  status: 'OK',
+  version: '0.1.0',
+  ollama: { state: 'REACHABLE', missingModels: [] },
+  graph: { state: 'READY', storageForm: 'file' },
+  cloud: CLOUD_OFF,
+}
 const UNAUTHORIZED = {
   error: { code: 'UNAUTHORIZED', message: 'The request carries no valid caller token.' },
 }
 
 const answeredBody = {
   status: 'ANSWERED',
+  model: LOCAL,
   answer: {
     text: 'Anna moved to Lisbon in March 2024.',
     citations: [
@@ -26,6 +40,7 @@ const answeredBody = {
 
 const answered = {
   kind: 'answered',
+  model: LOCAL,
   answer: {
     text: 'Anna moved to Lisbon in March 2024.',
     citations: [
@@ -64,7 +79,7 @@ describe('postQuestion', () => {
   test('a reply with a status the page does not know comes back as an unreadable reply', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: 'PENDING', answer: answeredBody.answer }))
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'unreadable' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
   })
 
   test.each([
@@ -75,7 +90,7 @@ describe('postQuestion', () => {
   ])('a reply that is %s comes back as an unreadable reply', async (_case, body) => {
     fetchMock.mockResolvedValue(jsonResponse(body, 502))
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'unreadable' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
   })
 
   test('an answered reply with a citation that lacks its excerpt comes back as an unreadable reply', async () => {
@@ -83,7 +98,7 @@ describe('postQuestion', () => {
       jsonResponse({ status: 'ANSWERED', answer: { text: 'A text.', citations: [{ chatId: 123 }] } }),
     )
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'unreadable' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
   })
 
   test('a refusal with a reason the page does not know comes back as an unreadable reply', async () => {
@@ -91,13 +106,13 @@ describe('postQuestion', () => {
       jsonResponse({ status: 'REFUSED', refusal: { reason: 'TOO_BUSY', text: 'Not now.' } }),
     )
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'unreadable' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
   })
 
   test('an answered reply comes back as its text and its citations', async () => {
     fetchMock.mockResolvedValue(jsonResponse(answeredBody))
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual(answered)
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual(answered)
   })
 
   test.each(['NOT_IN_HISTORY', 'NOTHING_RETRIEVED', 'INVALID_MODEL_OUTPUT'])(
@@ -107,7 +122,7 @@ describe('postQuestion', () => {
         jsonResponse({ status: 'REFUSED', refusal: { reason, text: 'Your history does not contain an answer to this.' } }),
       )
 
-      await expect(postQuestion(QUESTION)).resolves.toEqual({
+      await expect(postQuestion(QUESTION, false)).resolves.toEqual({
         kind: 'refused',
         refusal: { reason, text: 'Your history does not contain an answer to this.' },
       })
@@ -122,7 +137,7 @@ describe('postQuestion', () => {
       ),
     )
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({
       kind: 'error',
       code: 'OLLAMA_UNREACHABLE',
       message: 'Ollama cannot answer now. Missing models: deepseek-r1:7b.',
@@ -132,19 +147,19 @@ describe('postQuestion', () => {
   test('an error envelope whose message is not text comes back as an unreadable reply', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ error: { code: 'INTERNAL_ERROR', message: {} } }, 500))
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'unreadable' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
   })
 
   test('a request that cannot reach the backend comes back as a network failure', async () => {
     fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
 
-    await expect(postQuestion(QUESTION)).resolves.toEqual({ kind: 'network' })
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'network' })
   })
 
   test('sends the question as JSON to the answers endpoint, once', async () => {
     fetchMock.mockResolvedValue(jsonResponse(answeredBody))
 
-    await postQuestion(QUESTION)
+    await postQuestion(QUESTION, false)
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [path, init] = fetchMock.mock.calls[0]
@@ -152,7 +167,7 @@ describe('postQuestion', () => {
     expect(init).toMatchObject({
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: QUESTION }),
+      body: JSON.stringify({ question: QUESTION, useCloud: false }),
     })
   })
 
@@ -165,7 +180,7 @@ describe('postQuestion', () => {
         }),
     )
 
-    const pending = postQuestion(QUESTION)
+    const pending = postQuestion(QUESTION, false)
     await vi.advanceTimersByTimeAsync(149_999)
     expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(false)
 
@@ -183,6 +198,7 @@ describe('checkHealth', () => {
         version: '0.1.0',
         ollama: { state: 'REACHABLE', missingModels: [] },
         graph: { state: 'READY', storageForm: 'file' },
+        cloud: CLOUD_OFF,
       }),
     )
 
@@ -193,6 +209,7 @@ describe('checkHealth', () => {
         version: '0.1.0',
         ollama: { state: 'REACHABLE', missingModels: [] },
         graph: { state: 'READY', storageForm: 'file' },
+        cloud: CLOUD_OFF,
       },
     })
     const [path, init] = fetchMock.mock.calls[0]
@@ -207,6 +224,7 @@ describe('checkHealth', () => {
         version: '0.1.0',
         ollama: { state: 'MISSING_MODELS', missingModels: ['deepseek-r1:7b'] },
         graph: { state: 'READY', storageForm: 'file' },
+        cloud: CLOUD_OFF,
       }),
     )
 
@@ -217,6 +235,7 @@ describe('checkHealth', () => {
         version: '0.1.0',
         ollama: { state: 'MISSING_MODELS', missingModels: ['deepseek-r1:7b'] },
         graph: { state: 'READY', storageForm: 'file' },
+        cloud: CLOUD_OFF,
       },
     })
   })
@@ -248,6 +267,7 @@ describe('the token the page holds', () => {
         version: '0.1.0',
         ollama: { state: 'REACHABLE', missingModels: [] },
         graph: { state: 'READY', storageForm: 'file' },
+        cloud: CLOUD_OFF,
       }),
     )
 
@@ -265,7 +285,7 @@ describe('the token the page holds', () => {
     holdAToken()
     fetchMock.mockResolvedValue(jsonResponse(answeredBody))
 
-    await postQuestion(QUESTION)
+    await postQuestion(QUESTION, false)
 
     const [path, init] = fetchMock.mock.calls[0]
     expect(path).toBe('/api/answers')
@@ -275,21 +295,21 @@ describe('the token the page holds', () => {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${TOKEN}`,
     })
-    expect(init?.body).toBe(JSON.stringify({ question: QUESTION }))
+    expect(init?.body).toBe(JSON.stringify({ question: QUESTION, useCloud: false }))
   })
 
   test('with no token held, a request carries no Authorization header', async () => {
     expect(sessionStorage.length).toBe(0)
     fetchMock.mockResolvedValue(jsonResponse(answeredBody))
 
-    await postQuestion(QUESTION)
+    await postQuestion(QUESTION, false)
 
     expect(fetchMock.mock.calls[0][1]?.headers).toEqual({ 'Content-Type': 'application/json' })
   })
 
   test.each([
     ['the health check', () => checkHealth()],
-    ['a question', () => postQuestion(QUESTION)],
+    ['a question', () => postQuestion(QUESTION, false)],
   ] as const)(
     'a reply to %s with the code UNAUTHORIZED comes back as that error and removes the stored token',
     async (_case, request) => {
@@ -308,7 +328,7 @@ describe('the token the page holds', () => {
 
   test.each([
     ['the health check', () => checkHealth()],
-    ['a question', () => postQuestion(QUESTION)],
+    ['a question', () => postQuestion(QUESTION, false)],
   ] as const)(
     'a reply to %s with the code UNAUTHORIZED and no text for a message comes back as the error, with no message',
     async (_case, request) => {
@@ -333,5 +353,72 @@ describe('the token the page holds', () => {
     await checkHealth()
 
     expect(sessionStorage.getItem(TOKEN_KEY)).toBe(TOKEN)
+  })
+})
+
+describe('the model that answered, and the cloud', () => {
+  test.each([
+    ['without a model', { ...answeredBody, model: undefined }],
+    ['whose model is not an object', { ...answeredBody, model: 'deepseek-r1:7b' }],
+    [
+      'whose model has a kind the page does not know',
+      { ...answeredBody, model: { kind: 'other', name: 'deepseek-r1:7b' } },
+    ],
+    ['whose model names none', { ...answeredBody, model: { kind: 'local' } }],
+  ])('an answered reply %s comes back as an unreadable reply', async (_case, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body))
+
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  test.each([
+    ['the model on this machine', LOCAL],
+    ['the cloud model', CLOUD],
+  ])('an answered reply comes back naming %s', async (_case, model) => {
+    fetchMock.mockResolvedValue(jsonResponse({ ...answeredBody, model }))
+
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({
+      kind: 'answered',
+      model,
+      answer: answeredBody.answer,
+    })
+  })
+
+  test.each([
+    ['without a cloud', { ...HEALTH, cloud: undefined }],
+    ['whose cloud is not an object', { ...HEALTH, cloud: 'OFF' }],
+    [
+      'whose cloud has a state the page does not know',
+      { ...HEALTH, cloud: { ...CLOUD_READY, state: 'PENDING' } },
+    ],
+    ['whose cloud has a missing list that is not a list', { ...HEALTH, cloud: { ...CLOUD_READY, missing: 'key' } }],
+    ['that says the cloud is READY and names no host', { ...HEALTH, cloud: { ...CLOUD_READY, host: null } }],
+    ['that says the cloud is READY and names no model', { ...HEALTH, cloud: { ...CLOUD_READY, model: null } }],
+    ['whose cloud has a host that is not text', { ...HEALTH, cloud: { ...CLOUD_OFF, host: 9 } }],
+  ])('a health reply %s comes back as an unreadable reply', async (_case, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body))
+
+    await expect(checkHealth()).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  test.each([
+    ['off', CLOUD_OFF],
+    ['not ready', CLOUD_NOT_READY],
+    ['ready', CLOUD_READY],
+  ])('a health reply comes back with the cloud %s, as it reports it', async (_case, cloud) => {
+    fetchMock.mockResolvedValue(jsonResponse({ ...HEALTH, cloud }))
+
+    const reply = await checkHealth()
+
+    expect(reply.kind === 'health' && reply.health.cloud).toEqual(cloud)
+    expect(reply).toEqual({ kind: 'health', health: { ...HEALTH, cloud } })
+  })
+
+  test('a ticked box is sent as useCloud true', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(answeredBody))
+
+    await postQuestion(QUESTION, true)
+
+    expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({ question: QUESTION, useCloud: true })
   })
 })

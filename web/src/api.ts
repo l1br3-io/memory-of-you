@@ -6,10 +6,13 @@ import type {
   ApiError,
   AskResult,
   Citation,
+  CloudHealth,
+  CloudState,
   Failure,
   GraphState,
   HealthReply,
   HealthResult,
+  ModelInfo,
   OllamaState,
   RefusalReason,
 } from './types'
@@ -100,22 +103,45 @@ function citation(value: unknown): Citation | null {
   return { chatId, chatName, messageId, sentAt, sender, excerpt }
 }
 
+function modelInfo(value: unknown): ModelInfo | null {
+  if (!isRecord(value)) return null
+  const { kind, name } = value
+  if (!isOneOf<ModelInfo['kind']>(kind, ['local', 'cloud']) || !isText(name)) return null
+  return { kind, name }
+}
+
+// The cloud as health reports it. A reply that says READY and does not name
+// the model and the host cannot be read: the page has nothing to call it.
+function cloudHealth(value: unknown): CloudHealth | null {
+  if (!isRecord(value)) return null
+  const { state, model, host, missing } = value
+  if (!isOneOf<CloudState>(state, ['OFF', 'NOT_READY', 'READY'])) return null
+  if (!isTextOrNull(model) || !isTextOrNull(host)) return null
+  if (!Array.isArray(missing) || !missing.every(isText)) return null
+  if (state === 'READY') {
+    return isText(model) && isText(host) ? { state, model, host, missing: [...missing] } : null
+  }
+  return { state, model, host, missing: [...missing] }
+}
+
 function answerReply(body: unknown): AnswerReply | ApiError | null {
   if (!isRecord(body)) return null
-  const { error, status, answer, refusal } = body
+  const { error, status, model, answer, refusal } = body
   if (isRecord(error)) {
     const { code, message } = error
     return isText(code) && isText(message) ? { error: { code, message } } : null
   }
   if (status === 'ANSWERED') {
+    const checkedModel = modelInfo(model)
     if (!isRecord(answer) || !isText(answer.text) || !Array.isArray(answer.citations)) return null
+    if (checkedModel === null) return null
     const citations: Citation[] = []
     for (const item of answer.citations) {
       const checked = citation(item)
       if (checked === null) return null
       citations.push(checked)
     }
-    return { status, answer: { text: answer.text, citations } }
+    return { status, model: checkedModel, answer: { text: answer.text, citations } }
   }
   if (status === 'REFUSED') {
     if (!isRecord(refusal)) return null
@@ -129,6 +155,8 @@ function answerReply(body: unknown): AnswerReply | ApiError | null {
 
 function healthReply(body: unknown): HealthReply | null {
   if (!isRecord(body) || !isRecord(body.ollama) || !isRecord(body.graph)) return null
+  const cloud = cloudHealth(body.cloud)
+  if (cloud === null) return null
   const { status, version } = body
   const { state, missingModels } = body.ollama
   const { state: graphState, storageForm } = body.graph
@@ -138,20 +166,28 @@ function healthReply(body: unknown): HealthReply | null {
   if (!Array.isArray(missingModels) || !missingModels.every(isText)) return null
   if (!isOneOf<GraphState>(graphState, ['READY', 'UNAVAILABLE'])) return null
   if (!isTextOrNull(storageForm)) return null
-  return { status, version, ollama: { state, missingModels: [...missingModels] }, graph: { state: graphState, storageForm } }
+  return {
+    status,
+    version,
+    ollama: { state, missingModels: [...missingModels] },
+    graph: { state: graphState, storageForm },
+    cloud,
+  }
 }
 
-export async function postQuestion(question: string): Promise<AskResult> {
+// A question for the server, with the owner's tick on the cloud's box as it
+// was: sent as `useCloud`, true or false, and kept nowhere.
+export async function postQuestion(question: string, useCloud: boolean): Promise<AskResult> {
   const reply = await request('/api/answers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ question }),
+    body: JSON.stringify({ question, useCloud }),
   })
   if (!('body' in reply)) return reply
   const checked = answerReply(reply.body)
   if (checked === null) return UNREADABLE
   if ('error' in checked) return { kind: 'error', code: checked.error.code, message: checked.error.message }
-  if (checked.status === 'ANSWERED') return { kind: 'answered', answer: checked.answer }
+  if (checked.status === 'ANSWERED') return { kind: 'answered', model: checked.model, answer: checked.answer }
   return { kind: 'refused', refusal: checked.refusal }
 }
 

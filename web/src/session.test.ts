@@ -330,7 +330,7 @@ describe('the console', () => {
     fetchMock.mockResolvedValue(jsonResponse({ status: 'ANSWERED', answer: { text: 'A text.', citations: [] } }))
 
     await checkHealth()
-    await postQuestion('When did Anna move to Lisbon?')
+    await postQuestion('When did Anna move to Lisbon?', false)
 
     expect(requests()).toHaveLength(2)
     expect(recorded.written()).not.toContain(TOKEN)
