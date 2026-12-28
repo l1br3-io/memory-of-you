@@ -19,7 +19,15 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel
 
 from memory_of_you.graph.cloud_key import KEY_FILE_NAME, KeyFileError, read_key
-from memory_of_you.graph.wrapper import GraphError
+from memory_of_you.graph.wrapper import (
+    EpisodeInput,
+    EpisodeRecord,
+    Fact,
+    Graph,
+    GraphError,
+    GraphHealth,
+    Retrieved,
+)
 from memory_of_you.guard import GuardError, admit
 from memory_of_you.settings import AppSettings
 
@@ -64,13 +72,18 @@ class SecondRequest(Exception):
 
 
 class _RequestGate:
-    """The request hook of one cloud call: the allowed headers alone, and one request alone.
+    """The request hook of one cloud call: the allowed headers alone, the key as the one credential, and one request alone.
 
-    A second request is refused before it is sent, and the gate remembers, so
-    that the call ends as `CLOUD_FAILED` and not as a failure to connect.
+    The key is written into the `Authorization` header here, last before the
+    request leaves. The SDK merges the headers of `OPENAI_CUSTOM_HEADERS`
+    after its own, so a credential in the shell would otherwise go to the
+    provider in place of the key. A second request is refused before it is
+    sent, and the gate remembers, so that the call ends as `CLOUD_FAILED` and
+    not as a failure to connect.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, key: str) -> None:
+        self._bearer = f"Bearer {key}"
         self.requests = 0  # those let through
         self.refused = False
 
@@ -80,6 +93,7 @@ class _RequestGate:
             raise SecondRequest
         self.requests += 1
         await _keep_allowed_headers(request)
+        request.headers["Authorization"] = self._bearer
 
 
 def build_http(
@@ -359,9 +373,10 @@ class CloudCompleter:
         """
         del model
         started = time.monotonic()
-        gate = _RequestGate()
+        gate: _RequestGate | None = None
         try:
             key, cloud_model, address = self._ready_for_a_call()
+            gate = _RequestGate(key)
             reply = await self._ask(
                 key, cloud_model, address, gate, messages, response_model, max_tokens
             )
@@ -369,7 +384,7 @@ class CloudCompleter:
             shown = "none" if error.status is None else error.status
             LOGGER.warning(
                 "cloud.call failed requests=%d code=%s status=%s cause=%s seconds=%.1f",
-                gate.requests,
+                0 if gate is None else gate.requests,
                 error.code,
                 shown,
                 error.cause,
@@ -442,3 +457,48 @@ class CloudCompleter:
                     _status_of(error),
                 )
         raise failure
+
+
+class GraphWithCloud:
+    """The graph the engine is given for a cloud question: the completion goes to the cloud, every other call to the graph it wraps.
+
+    Search and reads never leave this machine, and the reply is judged by the
+    engine's own checks against the evidence, as a local reply is.
+    """
+
+    def __init__(self, graph: Graph, cloud: CloudCompleter) -> None:
+        self._graph = graph
+        self._cloud = cloud
+
+    async def add_episode(self, episode: EpisodeInput) -> EpisodeRecord:
+        return await self._graph.add_episode(episode)
+
+    async def get_episodes(self, uuids: Sequence[str]) -> list[EpisodeRecord]:
+        return await self._graph.get_episodes(uuids)
+
+    async def search_episodes(self, query: str) -> list[EpisodeRecord]:
+        return await self._graph.search_episodes(query)
+
+    async def search_facts(self, query: str) -> tuple[Fact, ...]:
+        return await self._graph.search_facts(query)
+
+    async def search(self, query: str) -> Retrieved:
+        return await self._graph.search(query)
+
+    async def complete_json(
+        self,
+        messages: Sequence[tuple[str, str]],
+        response_model: type[BaseModel],
+        *,
+        model: str | None = None,
+        max_tokens: int = 1024,
+    ) -> BaseModel:
+        return await self._cloud.complete_json(
+            messages, response_model, model=model, max_tokens=max_tokens
+        )
+
+    async def health(self) -> GraphHealth:
+        return await self._graph.health()
+
+    async def close(self) -> None:
+        await self._graph.close()

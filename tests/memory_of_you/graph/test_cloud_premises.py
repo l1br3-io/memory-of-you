@@ -3,7 +3,11 @@
 import ast
 import asyncio
 import inspect
+import json
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,6 +28,14 @@ from memory_of_you.graph.cloud import (
 )
 from memory_of_you.logging_setup import setup_logging
 from memory_of_you.settings import AppSettings
+from tests.memory_of_you.fakes.cloud import (
+    KEY,
+    LOCAL_MODEL,
+    MODEL,
+    PROVIDER,
+    QUESTION,
+    make_key,
+)
 
 MARKER = "MARKER-provider-error-body-5d1a"
 
@@ -226,3 +238,208 @@ def test_cloud_imports_nothing_of_api_or_ask():
         # `..api.app` and `memory_of_you.api.app` both read as `api` here.
         bare = name.lstrip(".").removeprefix("memory_of_you.")
         assert bare.split(".")[0] not in {"api", "ask"}, name
+
+
+# ---- Premise 3: the environment stays out ----
+
+# Every variable the SDK reads, as SPEC-cloud-llm.md lists them. Each is set
+# to a sentinel of its own in the child's shell, except `OPENAI_LOG`, which
+# is the SDK's logging switch.
+SHELL_VARIABLES = (
+    "OPENAI_API_KEY",
+    "OPENAI_ADMIN_KEY",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "OPENAI_WEBHOOK_SECRET",
+    "OPENAI_BASE_URL",
+    "OPENAI_CUSTOM_HEADERS",
+    "OPENAI_LOG",
+    "OPENAI_API_TYPE",
+    "OPENAI_API_VERSION",
+    "AZURE_OPENAI_ENDPOINT",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_AD_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_BEDROCK_BASE_URL",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+)
+SHELL_SENTINELS = {name: f"MARKER-shell-{name}-b3e1" for name in SHELL_VARIABLES}
+ENVIRONMENT = dict(SHELL_SENTINELS, OPENAI_LOG="debug")
+# Extra headers are `name: value` lines to the SDK: one it should not carry,
+# and an Authorization it should not take.
+ENVIRONMENT["OPENAI_CUSTOM_HEADERS"] = (
+    f"X-Shell-Sentinel: {SHELL_SENTINELS['OPENAI_CUSTOM_HEADERS']}\n"
+    f"Authorization: Bearer {SHELL_SENTINELS['OPENAI_CUSTOM_HEADERS']}"
+)
+REPLY = "MARKER-reply-8d4a"
+CHANNEL = "MARKER-channel-5c2b"
+
+# A process readied as an entry point readies one, with every variable of the
+# shell set, logging at DEBUG, the guard installed: one call answered and one
+# refused, through the real completer on a transport that answers. The report
+# goes to stdout; the log goes to stderr, as it does in production.
+ENVIRONMENT_CHILD = """
+import asyncio
+import json
+import logging
+import sys
+
+import httpx2
+from pydantic import BaseModel
+
+from memory_of_you.graph.cloud import CloudCompleter, CloudError, CloudSettings
+from memory_of_you.guard import current_admission, prepare_process
+from memory_of_you.settings import AppSettings
+
+markers = json.loads(sys.argv[1])
+
+
+class Draft(BaseModel):
+    answer: str
+
+
+class Recording(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+async def main():
+    requests = []
+
+    def answer(request):
+        requests.append(
+            {
+                "method": request.method,
+                "url": str(request.url),
+                "headers": {name: request.headers[name] for name in request.headers},
+                "body": request.content.decode("utf-8"),
+            }
+        )
+        if len(requests) == 1:
+            content = json.dumps({"answer": markers["reply"]})
+            return httpx2.Response(
+                200, json={"choices": [{"message": {"content": content}}]}
+            )
+        return httpx2.Response(
+            400,
+            json={"error": {"message": markers["provider"] + " the provider's own words"}},
+        )
+
+    async def no_lookup(host, port):
+        return frozenset({"192.0.2.9"})
+
+    prepare_process(AppSettings())
+    recording = Recording()
+    logging.getLogger().addHandler(recording)
+    # A DEBUG line of our own, to show that a DEBUG record would be seen.
+    logging.getLogger("memory_of_you.premise").debug(markers["channel"])
+
+    built = CloudCompleter(
+        CloudSettings(), resolve=no_lookup, transport=httpx2.MockTransport(answer)
+    )
+    messages = [
+        ("system", "You answer from the messages given."),
+        ("user", markers["question"]),
+    ]
+    outcomes = []
+    admissions = []
+    for _ in range(2):
+        try:
+            reply = await built.complete_json(
+                messages, Draft, model=markers["local_model"], max_tokens=77
+            )
+            outcomes.append({"answered": True, "answer": reply.answer})
+        except CloudError as error:
+            outcomes.append({"answered": False, "code": error.code})
+        admissions.append(current_admission() is None)
+    print(
+        json.dumps(
+            {
+                "requests": requests,
+                "outcomes": outcomes,
+                "admissions": admissions,
+                "log": recording.lines,
+            }
+        )
+    )
+
+
+asyncio.run(main())
+"""
+
+
+def test_premise_3_with_every_variable_the_sdk_reads_set_nothing_of_the_shell_leaves(
+    tmp_path,
+):
+    data_dir = tmp_path / "data"
+    make_key(data_dir)
+    markers = {
+        "key": KEY,
+        "local_model": LOCAL_MODEL,
+        "question": QUESTION,
+        "reply": REPLY,
+        "provider": PROVIDER,
+        "channel": CHANNEL,
+    }
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", ENVIRONMENT_CHILD, json.dumps(markers)],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+        env={
+            **os.environ,
+            **ENVIRONMENT,
+            "MOY_LOG_LEVEL": "DEBUG",
+            "MOY_DATA_DIR": str(data_dir),
+            "MOY_CLOUD_LLM_BASE_URL": BASE_URL,
+            "MOY_CLOUD_LLM_MODEL": MODEL,
+        },
+    )
+    assert completed.returncode == 0, completed.stderr
+    report = json.loads(completed.stdout)
+
+    # Two calls went through the completer: one answered, one refused by the
+    # provider's 400, each leaving no admission open.
+    assert report["outcomes"] == [
+        {"answered": True, "answer": REPLY},
+        {"answered": False, "code": "CLOUD_BAD_REQUEST"},
+    ]
+    assert report["admissions"] == [True, True]
+
+    assert len(report["requests"]) == 2
+    for sent in report["requests"]:
+        assert (sent["method"], sent["url"]) == ("POST", URL)
+        assert set(sent["headers"]) <= ALLOWED_HEADERS
+        assert sent["headers"]["authorization"] == f"Bearer {KEY}"
+        # The question leaves, as it does by design; nothing of the shell does.
+        assert QUESTION in sent["body"]
+        for sentinel in SHELL_SENTINELS.values():
+            assert sentinel not in sent["url"]
+            assert sentinel not in sent["body"]
+        for marker in (LOCAL_MODEL, REPLY):
+            assert marker not in sent["body"]
+        assert "x-shell-sentinel" not in sent["headers"]
+
+    # The log channel is open at DEBUG, so a line that should not exist is seen.
+    assert CHANNEL in completed.stderr
+    assert CHANNEL in report["log"]
+    printed = "\n".join([completed.stderr, *report["log"]])
+    for marker in (
+        KEY,
+        LOCAL_MODEL,
+        QUESTION,
+        REPLY,
+        PROVIDER,
+        *SHELL_SENTINELS.values(),
+    ):
+        assert marker not in printed
+    assert "cloud.call ok requests=1" in completed.stderr
+    assert "cloud.call failed requests=1 code=CLOUD_BAD_REQUEST" in completed.stderr

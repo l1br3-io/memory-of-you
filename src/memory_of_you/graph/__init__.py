@@ -1,5 +1,6 @@
 """The graph package: the memory stored as a temporal knowledge graph on this machine."""
 
+from memory_of_you.graph.cloud import CloudCompleter, CloudError, GraphWithCloud
 from memory_of_you.graph.settings import GraphSettings
 from memory_of_you.graph.wrapper import (
     EpisodeInput,
@@ -13,6 +14,8 @@ from memory_of_you.graph.wrapper import (
 )
 
 __all__ = [
+    "CloudCompleter",
+    "CloudError",
     "EpisodeInput",
     "EpisodeRecord",
     "Fact",
@@ -20,6 +23,7 @@ __all__ = [
     "GraphError",
     "GraphHealth",
     "GraphSettings",
+    "GraphWithCloud",
     "Retrieved",
     "open_graph",
 ]

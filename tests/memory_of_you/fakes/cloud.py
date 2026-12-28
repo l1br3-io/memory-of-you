@@ -1,5 +1,6 @@
-"""Fakes for the cloud's tests: a transport that answers as told, a name lookup that records, and a completer ready on them. No test resolves a name or sends a packet."""
+"""Fakes for the cloud's tests: a transport that answers as told or not at all, a name lookup that records, a completer ready on them and a fake one that records what it was asked. No test resolves a name or sends a packet."""
 
+import asyncio
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -7,9 +8,14 @@ from pathlib import Path
 import httpx2
 from pydantic import BaseModel
 
-from memory_of_you.graph.cloud import CloudCompleter, CloudSettings
+from memory_of_you.graph.cloud import (
+    CloudCompleter,
+    CloudHealth,
+    CloudSettings,
+)
 from memory_of_you.graph.cloud_key import key_file, read_key
 from memory_of_you.guard import current_admission
+from tests.memory_of_you.fakes.graph import Completion
 
 # An address no request is ever sent to: the transport answers, nothing else.
 HOST = "cloud.example"
@@ -22,6 +28,8 @@ PROVIDER = "MARKER-provider-body-2c8f"
 QUESTION = "Who was at the door? MARKER-question-6b1e"
 MESSAGES = [("system", "You answer from the messages given."), ("user", QUESTION)]
 PINNED = "192.0.2.9"
+# The two settings that make the cloud ready; the key file makes it the third.
+READY = {"cloud_llm_base_url": BASE_URL, "cloud_llm_model": MODEL}
 
 
 class Draft(BaseModel):
@@ -86,6 +94,33 @@ class Answering:
         return json.loads(self.requests[index].content)
 
 
+class Hanging:
+    """A provider that does not answer in time, on an `httpx2.MockTransport`.
+
+    That transport enforces no timeout, so the handler does what a real
+    transport would: it waits the request's own read timeout and then raises
+    the error a real one raises. With `forever` it never answers at all, for a
+    call that something else ends. `arrived` is set once a request has reached
+    the provider.
+    """
+
+    def __init__(self, *, forever: bool = False) -> None:
+        self.forever = forever
+        self.arrived = asyncio.Event()
+        self.requests: list[httpx2.Request] = []
+        self.transport = httpx2.MockTransport(self._hang)
+
+    async def _hang(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        self.arrived.set()
+        if self.forever:
+            await asyncio.Event().wait()
+        await asyncio.sleep(request.extensions["timeout"]["read"])
+        raise httpx2.ReadTimeout(
+            "The provider did not answer in time.", request=request
+        )
+
+
 def make_key(data_dir: Path, content: str = KEY) -> Path:
     """The key file as the owner makes it: written once, by hand, for the owner alone."""
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -99,20 +134,61 @@ def completer(
     data_dir: Path,
     *,
     answering: Answering | None = None,
+    transport: httpx2.AsyncBaseTransport | None = None,
     lookup: FakeResolve | None = None,
     read: Callable[[Path], str] = read_key,
     **settings,
 ) -> tuple[CloudCompleter, Answering, FakeResolve]:
-    """A completer on a transport that answers, a name lookup that answers and the key reader given."""
+    """A completer on a transport that answers, a name lookup that answers and the key reader given.
+
+    `transport` replaces the answering one, for a provider that hangs.
+    """
     answering = answering or Answering()
     lookup = lookup or FakeResolve()
     built = CloudCompleter(
         CloudSettings(data_dir=data_dir, **settings),
         read_key=read,
         resolve=lookup,
-        transport=answering.transport,
+        transport=transport or answering.transport,
     )
     return built, answering, lookup
+
+
+class FakeCompleter:
+    """Stands in for the cloud completer and records what it was asked: the state, and each completion.
+
+    `replies` are given back in turn, an exception raised, a model returned;
+    asked for more than it holds, it fails the test.
+    """
+
+    def __init__(self, replies: Sequence[BaseModel | Exception] = ()) -> None:
+        self.states = 0
+        self.completions: list[Completion] = []
+        self.replies: list[BaseModel | Exception] = list(replies)
+
+    def state(self) -> CloudHealth:
+        self.states += 1
+        return CloudHealth("READY", MODEL, HOST, ())
+
+    async def complete_json(
+        self,
+        messages: Sequence[tuple[str, str]],
+        response_model: type[BaseModel],
+        *,
+        model: str | None = None,
+        max_tokens: int = 1024,
+    ) -> BaseModel:
+        self.completions.append(
+            Completion(tuple(messages), response_model, model, max_tokens)
+        )
+        if not self.replies:
+            raise AssertionError(
+                "The fake completer was asked for a reply it was not given."
+            )
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
 
 
 async def ask(

@@ -14,12 +14,15 @@ GRAPH = "graph"
 GRAPHITI = "graphiti_core"
 # The names of the contract in SPEC-graph.md; a change here is a change to that.
 CONTRACT = {
+    "CloudCompleter",
+    "CloudError",
     "EpisodeInput",
     "EpisodeRecord",
     "Fact",
     "Graph",
     "GraphError",
     "GraphHealth",
+    "GraphWithCloud",
     "GraphSettings",
     "Retrieved",
     "open_graph",

@@ -14,6 +14,7 @@ import pytest
 
 from memory_of_you.graph import cloud
 from memory_of_you.graph.cloud import (
+    ALLOWED_HEADERS,
     CLOUD_TIMEOUT_SECONDS,
     CloudError,
     OneAttemptClient,
@@ -28,12 +29,13 @@ from tests.memory_of_you.fakes.cloud import (
     HOST,
     KEY,
     LOCAL_MODEL,
-    MODEL,
     PINNED,
     PROVIDER,
     QUESTION,
+    READY,
     Answering,
     FakeResolve,
+    Hanging,
     ask,
     completer,
     make_key,
@@ -41,7 +43,6 @@ from tests.memory_of_you.fakes.cloud import (
 
 LOGGER = "memory_of_you.graph.cloud"
 ELSEWHERE = "https://elsewhere.example/v1/chat/completions"
-READY = {"cloud_llm_base_url": BASE_URL, "cloud_llm_model": MODEL}
 # Each must appear only where its test says it may.
 SENTINELS = (KEY, PROVIDER, QUESTION, LOCAL_MODEL)
 
@@ -473,7 +474,7 @@ def test_a_second_request_in_one_call_is_refused_before_it_is_sent(
 
 
 def test_the_hook_of_one_call_filters_the_headers_and_refuses_the_second_request():
-    gate = cloud._RequestGate()
+    gate = cloud._RequestGate(KEY)
     seen = []
     http = build_http(
         httpx2.MockTransport(
@@ -481,10 +482,15 @@ def test_the_hook_of_one_call_filters_the_headers_and_refuses_the_second_request
         ),
         hook=gate,
     )
+    # The request comes with another credential and a header the allowlist
+    # does not name; neither is what leaves.
     request = httpx2.Request(
         "POST",
         BASE_URL,
-        headers={"Authorization": "Bearer k", "X-Stainless-Os": "Linux"},
+        headers={
+            "Authorization": "Bearer MARKER-another-credential-c4d9",
+            "X-Stainless-Os": "Linux",
+        },
     )
 
     async def twice():
@@ -497,7 +503,7 @@ def test_the_hook_of_one_call_filters_the_headers_and_refuses_the_second_request
 
     assert len(seen) == 1
     assert "x-stainless-os" not in seen[0].headers
-    assert seen[0].headers["authorization"] == "Bearer k"
+    assert seen[0].headers["authorization"] == f"Bearer {KEY}"
     assert gate.requests == 1
     assert gate.refused is True
 
@@ -584,3 +590,74 @@ def test_one_log_line_per_cloud_call(tmp_path, logged_as_in_production, caplog):
     ]
     for sentinel in SENTINELS:
         assert sentinel not in caplog.text
+
+
+# ---- Out of time ----
+
+
+def test_the_clouds_bound_ends_a_provider_that_hangs_as_unreachable(
+    tmp_path, monkeypatch, logged_as_in_production, caplog
+):
+    monkeypatch.setattr(cloud, "CLOUD_TIMEOUT_SECONDS", 0.05)
+    make_key(tmp_path)
+    hanging = Hanging()
+    built, _, _ = completer(tmp_path, transport=hanging.transport, **READY)
+
+    with pytest.raises(CloudError) as failed:
+        asyncio.run(ask(built))
+
+    assert failed.value.code == "CLOUD_UNREACHABLE"
+    assert failed.value.cause == "ReadTimeout"
+    assert failed.value.status is None
+    assert len(hanging.requests) == 1
+    assert current_admission() is None
+    assert cloud_lines(caplog) == [
+        "cloud.call failed requests=1 code=CLOUD_UNREACHABLE status=none cause=ReadTimeout seconds=N"
+    ]
+
+
+def test_an_admission_left_open_is_closed_when_the_call_is_cancelled(tmp_path):
+    make_key(tmp_path)
+    hanging = Hanging(forever=True)
+    built, _, _ = completer(tmp_path, transport=hanging.transport, **READY)
+
+    async def cancelled_while_the_provider_hangs() -> None:
+        call = asyncio.create_task(ask(built))
+        await asyncio.wait_for(hanging.arrived.wait(), timeout=5)
+        assert current_admission() is not None
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert current_admission() is None
+
+    asyncio.run(cancelled_while_the_provider_hangs())
+    assert len(hanging.requests) == 1
+
+
+# ---- The key is the credential ----
+
+
+def test_the_hook_writes_the_key_into_the_authorization_header_whatever_came_before():
+    # The SDK merges headers from OPENAI_CUSTOM_HEADERS after its own, so a
+    # credential in the shell would reach the provider in place of the key.
+    transport = Answering()
+    gate = cloud._RequestGate(KEY)
+    http = build_http(transport.transport, hook=gate)
+
+    async def sent_with_another_credential() -> None:
+        await http.post(
+            ELSEWHERE,
+            json={"a": 1},
+            headers={
+                "Authorization": "Bearer MARKER-another-credential-c4d9",
+                "X-Shell-Sentinel": "MARKER-shell-header-e8f2",
+            },
+        )
+        await http.aclose()
+
+    asyncio.run(sent_with_another_credential())
+
+    (request,) = transport.requests
+    assert request.headers["authorization"] == f"Bearer {KEY}"
+    assert "MARKER-another-credential" not in str(request.headers)
+    assert set(request.headers) <= set(ALLOWED_HEADERS)
