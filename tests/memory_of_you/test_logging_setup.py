@@ -22,6 +22,7 @@ LIBRARY_LOGGERS = (
     "httpx2",
     "httpcore2",
     "uvicorn.access",
+    "mcp",
 )
 # Each writes a line a request goes by; httpcore2 is the transport under httpx2.
 HTTP_LOGGERS = (
@@ -35,6 +36,9 @@ HTTP_LOGGERS = (
 # Where httpcore2 traces each call, at DEBUG, on loggers of its own.
 HTTPCORE2_LOGGERS = ("httpcore2.http11", "httpcore2.http2", "httpcore2.connection")
 UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
+# Where the MCP SDK writes its own line for a failed tool call, with the
+# error's text: on the server's side of a connection.
+SDK_LOGGERS = ("mcp", "mcp.server.mcpserver.server", "mcp.shared.session")
 
 
 class RecordingHandler(logging.Handler):
@@ -154,6 +158,27 @@ def test_a_warning_on_an_http_library_logger_still_reaches_the_root_handler(
     setup_logging(settings)
 
     logging.getLogger("httpx").warning(MARKER)
+
+    assert [record.getMessage() for record in recording.records] == [MARKER]
+
+
+@pytest.mark.parametrize("name", SDK_LOGGERS)
+def test_the_sdks_line_for_a_failed_tool_stays_out_even_at_debug(name, recording):
+    setup_logging(AppSettings(log_level="DEBUG"))
+
+    logging.getLogger(name).info(
+        "Tool 'ask' failed: 'Error executing tool ask: %s'", MARKER
+    )
+
+    assert recording.records == []
+
+
+def test_a_warning_on_the_sdk_logger_still_reaches_the_root_handler(
+    settings, recording
+):
+    setup_logging(settings)
+
+    logging.getLogger("mcp.server.mcpserver.server").warning(MARKER)
 
     assert [record.getMessage() for record in recording.records] == [MARKER]
 

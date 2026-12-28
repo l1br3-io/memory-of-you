@@ -25,7 +25,8 @@ def setup_logging(settings: AppSettings) -> None:
     graphiti.setLevel(logging.CRITICAL + 1)
     # Each writes a line a request goes by: openai sends through httpx2, whose
     # transport httpcore2 traces each call at DEBUG, and uvicorn's access line
-    # carries the path with its query.
+    # carries the path with its query. The MCP SDK writes one at INFO for a
+    # failed tool call, with the error's text.
     for name in (
         "openai",
         "httpx",
@@ -33,5 +34,6 @@ def setup_logging(settings: AppSettings) -> None:
         "httpx2",
         "httpcore2",
         "uvicorn.access",
+        "mcp",
     ):
         logging.getLogger(name).setLevel(logging.WARNING)

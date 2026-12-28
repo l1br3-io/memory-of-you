@@ -1,4 +1,4 @@
-"""The premises of the mcp module, proven on the installed SDK before anything is built on them: a server built with `log_level=None` leaves the root logger alone, a `ToolError` keeps its text and a crash keeps none, no tracing SDK is installed, a successful call writes no SDK record at INFO, and the package loads no graph library."""
+"""The premises of the mcp module, proven on the installed SDK before anything is built on them: a server built with `log_level=None` leaves the root logger alone, a `ToolError` keeps its text and a crash keeps none, no tracing SDK is installed, a successful call writes no SDK record at INFO, and the package and its server load no graph library, the SDK and the package shadowing neither the other."""
 
 import asyncio
 import importlib.util
@@ -42,10 +42,48 @@ IMPORT_CHILD = """
 import json
 import sys
 
+import mcp
 import memory_of_you.mcp
+import memory_of_you.mcp.server
 
 heavy = ("graphiti_core", "posthog", "openai", "numpy")
-print(json.dumps(sorted(name for name in sys.modules if name.split(".")[0] in heavy)))
+print(json.dumps({
+    "heavy": sorted(name for name in sys.modules if name.split(".")[0] in heavy),
+    "sdk": mcp.__file__,
+    "ours": memory_of_you.mcp.__file__,
+    "server_module": memory_of_you.mcp.server.__name__,
+}))
+"""
+
+# The server as this module builds it, in an interpreter whose root logger
+# starts clean: what it adds is seen.
+BUILT_CHILD = """
+import json
+import logging
+from pathlib import Path
+
+from memory_of_you.mcp import build_server
+from memory_of_you.mcp.settings import McpSettings
+
+root = logging.getLogger()
+
+
+def state():
+    return {
+        "handlers": [type(handler).__name__ for handler in root.handlers],
+        "level": root.level,
+    }
+
+
+before = state()
+server = build_server(
+    McpSettings(
+        data_dir=Path("."),
+        MOY_MCP_SERVER_URL="http://127.0.0.1:8000",
+        MOY_MCP_REQUEST_TIMEOUT_SECONDS=150.0,
+    )
+)
+print(json.dumps({"before": before, "after": state(), "name": server.name}))
 """
 
 
@@ -162,4 +200,22 @@ def test_a_successful_call_writes_no_record_at_info_or_above_from_the_server_sid
 
 
 def test_importing_the_package_loads_no_graph_library():
-    assert run_child(IMPORT_CHILD) == []
+    assert run_child(IMPORT_CHILD)["heavy"] == []
+
+
+def test_the_sdk_and_this_package_do_not_shadow_each_other():
+    seen = run_child(IMPORT_CHILD)
+
+    # `import mcp` is the SDK, out of site-packages; `memory_of_you.mcp` is
+    # this module, and its server imports under it.
+    assert seen["sdk"].endswith("site-packages/mcp/__init__.py")
+    assert seen["ours"].endswith("memory_of_you/mcp/__init__.py")
+    assert seen["server_module"] == "memory_of_you.mcp.server"
+
+
+def test_the_server_as_built_adds_no_handler_to_the_root_logger():
+    states = run_child(BUILT_CHILD)
+
+    assert states["before"]["handlers"] == []
+    assert states["after"] == states["before"]
+    assert states["name"] == "memory-of-you"
