@@ -62,11 +62,13 @@ install -m 600 /dev/null data/cloud-llm-key
 cat > data/cloud-llm-key
 ```
 
-Paste the key, press Enter, then Ctrl-D. It is one line of 1 to 512 ASCII
-characters, with no space and no control character in it. It is never in a
-backup, and the log holds neither the key nor what the provider answered.
-With a setting or the key file missing, the server starts all the same and
-says once in its log what is missing.
+Paste the key, press Enter, then Ctrl-D. It shows on your screen as you paste
+it and may stay in the terminal's scrollback; the shell's history is what it
+stays out of. It is one line of 1 to 512 ASCII characters, with no space and
+no control character in it. It is never in a backup, and the log holds
+neither the key nor what the provider answered. With a setting or the key
+file missing, the server starts all the same and says once in its log what is
+missing.
 
 What a provider keeps of what it is sent was not read here. Read its terms
 before a key goes in.
