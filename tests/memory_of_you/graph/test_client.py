@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -11,6 +13,7 @@ from pydantic import ValidationError
 from memory_of_you.graph.settings import GraphSettings
 from memory_of_you.settings import AppSettings
 
+ROOT = Path(__file__).resolve().parents[3]
 TEN_FIELDS = {
     "graph_path",
     "llm_model",
@@ -313,3 +316,16 @@ def test_construction_writes_nothing_to_the_data_directory(built, data_dir):
 def test_the_graph_admits_one_operation_at_each_gather_site(built):
     # Graphiti's own default is twenty; the spec asks before any concurrency above one.
     assert built["max_coroutines"] == 1
+
+
+# ---- How it is declared ----
+
+
+def test_openai_is_declared_since_the_client_module_imports_it_by_name():
+    # Until 2026-12-28 the package was installed only because graphiti-core names it.
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    names = {
+        dep.split("[")[0].split(">")[0].split("<")[0] for dep in project["dependencies"]
+    }
+
+    assert "openai" in names
