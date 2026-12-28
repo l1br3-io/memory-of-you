@@ -1,7 +1,7 @@
 [project]
 name = "memory-of-you"
 version = "0.1.0"
-description = "Ask questions about your own past, answered from your Telegram history"
+description = "Ask questions about your own past, answered from your chat history and other sources"
 readme = "README.md"
 license = "MIT"
 authors = [
