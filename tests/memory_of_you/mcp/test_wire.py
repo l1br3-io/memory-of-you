@@ -5,6 +5,7 @@ import inspect
 from datetime import UTC, datetime
 
 import pytest
+from pydantic import ValidationError
 
 from memory_of_you.api import schemas as api
 from memory_of_you.ask import AskSettings, RefusalReason
@@ -102,6 +103,60 @@ def test_an_error_envelope_crosses_both_ways():
         sent.error.message,
     )
     assert back == sent
+
+
+def test_the_envelope_holds_a_code_and_a_message_within_their_bounds():
+    at_the_bound = wire.ErrorEnvelope.model_validate(
+        {"error": {"code": "A" * 32, "message": "x" * 200}}
+    )
+    assert (at_the_bound.error.code, at_the_bound.error.message) == (
+        "A" * 32,
+        "x" * 200,
+    )
+
+    for code in ("lower_case", "A" * 33, "", "HAS SPACE", "OK\n"):
+        with pytest.raises(ValidationError, match="code"):
+            wire.ErrorEnvelope.model_validate(
+                {"error": {"code": code, "message": "Fine."}}
+            )
+    with pytest.raises(ValidationError, match="message"):
+        wire.ErrorEnvelope.model_validate(
+            {"error": {"code": "FINE", "message": "x" * 201}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("sent", "kind"),
+    [
+        (api_answered(), wire.Answered),
+        (api_refused("NOT_IN_HISTORY"), wire.Refused),
+        (api_envelope(), wire.ErrorEnvelope),
+    ],
+)
+def test_parse_body_tells_the_three_shapes_apart(sent, kind):
+    read = wire.parse_body(sent.model_dump())
+
+    assert isinstance(read, kind)
+    assert read == kind.model_validate(sent.model_dump())
+
+
+@pytest.mark.parametrize(
+    "held",
+    [
+        None,
+        [],
+        "text",
+        7,
+        {},
+        {"status": "PENDING"},
+        {"status": "ANSWERED"},
+        {"error": "flat"},
+        {"error": {}},
+    ],
+)
+def test_parse_body_refuses_what_is_none_of_the_three_shapes(held):
+    with pytest.raises(ValidationError):
+        wire.parse_body(held)
 
 
 @pytest.mark.parametrize(

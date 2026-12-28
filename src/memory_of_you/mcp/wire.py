@@ -1,12 +1,17 @@
 """The server's JSON as `moy-mcp` reads it: an answer, a refusal and the error envelope. This module imports no other module of this project, so the graph stack is never loaded to read an answer."""
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic.alias_generators import to_camel
 
 QUESTION_MAX_CHARS = 500  # the API's bound on a question, trimmed
+MAX_CODE_CHARS = 32  # of an error code from the server
+MAX_MESSAGE_CHARS = 200  # of an error message from the server
+CODE_PATTERN = (
+    r"^[A-Z0-9_]+$"  # the API's codes: upper-case words joined by underscores
+)
 
 RefusalReason = Literal["NOTHING_RETRIEVED", "NOT_IN_HISTORY", "INVALID_MODEL_OUTPUT"]
 
@@ -55,10 +60,10 @@ class Refused(Wire):
 
 
 class ErrorBody(Wire):
-    """The `error` object of the envelope: a stable code and a message that names nothing."""
+    """The `error` object of the envelope: a stable code and a message that names nothing, each within its bound."""
 
-    code: str
-    message: str
+    code: str = Field(max_length=MAX_CODE_CHARS, pattern=CODE_PATTERN)
+    message: str = Field(max_length=MAX_MESSAGE_CHARS)
 
 
 class ErrorEnvelope(Wire):
@@ -67,6 +72,19 @@ class ErrorEnvelope(Wire):
     error: ErrorBody
 
 
+type Held = Answered | Refused | ErrorEnvelope  # what a body of the server can be
+
+AnAnswer = Annotated[Answered | Refused, Field(discriminator="status")]
+_ANSWER = TypeAdapter(AnAnswer)
+
+
 def question_in_range(question: str) -> bool:
     """Whether a question is within the API's bound: 1 to `QUESTION_MAX_CHARS` characters, once trimmed."""
     return 1 <= len(question.strip()) <= QUESTION_MAX_CHARS
+
+
+def parse_body(held: object) -> Held:
+    """The one shape a body of the server has, read strictly; `pydantic.ValidationError` when it is none of the three."""
+    if isinstance(held, dict) and "error" in held:
+        return ErrorEnvelope.model_validate(held)
+    return _ANSWER.validate_python(held)
