@@ -6,7 +6,15 @@ import { QuestionForm } from './components/QuestionForm'
 import { RefusalView } from './components/RefusalView'
 import { StatusBanner, type Status } from './components/StatusBanner'
 import { openSession, sessionAtLoad, type Session } from './session'
-import type { AnswerBody, AskResult, Failure, HealthResult, ReadyCloud, Refusal } from './types'
+import type {
+  AnswerBody,
+  AskResult,
+  Failure,
+  HealthResult,
+  ModelInfo,
+  ReadyCloud,
+  Refusal,
+} from './types'
 
 // The server takes 1 to 500 characters, after trimming. The form holds to it;
 // this stands behind it for a value that arrives another way.
@@ -16,18 +24,19 @@ const LIMIT = 500
 // traded; then open, with a token, or locked, without one.
 type Access = 'opening' | Session['state']
 
-// The five states of a question.
+// The five states of a question. An answer carries the model that gave it and
+// the host it came from, where that is known.
 type Screen =
   | { state: 'idle' }
   | { state: 'asking' }
-  | { state: 'answered'; answer: AnswerBody }
+  | { state: 'answered'; answer: AnswerBody; model: ModelInfo; host: string | null }
   | { state: 'refused'; refusal: Refusal }
   | { state: 'failed'; failure: Failure }
 
-function screenOf(result: AskResult): Screen {
+function screenOf(result: AskResult, host: string | null): Screen {
   switch (result.kind) {
     case 'answered':
-      return { state: 'answered', answer: result.answer }
+      return { state: 'answered', answer: result.answer, model: result.model, host }
     case 'refused':
       return { state: 'refused', refusal: result.refusal }
     default:
@@ -112,13 +121,16 @@ export default function App() {
     lastUseCloud.current = useCloud
     setScreen({ state: 'asking' })
 
+    // The cloud's host as the page knew it when the question was asked: an
+    // answer by the cloud ends by naming where it came from.
+    const host = cloud?.host ?? null
     const reply = await postQuestion(question, useCloud)
     if (number !== latest.current) return
     if (unauthorized(reply)) {
       setAccess('locked')
       return
     }
-    setScreen(screenOf(reply))
+    setScreen(screenOf(reply, host))
   }
 
   // Focus follows the result: once an answer, a refusal or an error has
@@ -154,7 +166,9 @@ export default function App() {
             tabIndex={-1}
           >
             {screen.state === 'asking' && <StatusBanner status={{ kind: 'pending' }} />}
-            {screen.state === 'answered' && <AnswerView answer={screen.answer} />}
+            {screen.state === 'answered' && (
+              <AnswerView answer={screen.answer} model={screen.model} host={screen.host} />
+            )}
             {screen.state === 'refused' && (
               <RefusalView
                 refusal={screen.refusal}

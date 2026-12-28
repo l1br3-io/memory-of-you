@@ -23,6 +23,14 @@ const TIMEOUT_COPY = 'The model took too long. Try a shorter question.'
 const UNKNOWN_COPY = 'Something went wrong. Try again.'
 const OLLAMA_COPY = 'Ollama is not running or a model is missing.'
 const GRAPH_COPY = 'The memory graph could not be opened.'
+// The cloud's failures, one line each. The page's own words: the server's
+// message is shown for none of them.
+const CLOUD_NOT_CONFIGURED_COPY = 'The cloud model is not set up.'
+const CLOUD_KEY_REFUSED_COPY = 'The cloud model did not accept the key in data/cloud-llm-key.'
+const CLOUD_BUSY_COPY = 'The cloud model is busy. Try again in a moment.'
+const CLOUD_BAD_REQUEST_COPY = 'The cloud model did not take the request. Its settings may not fit it.'
+const CLOUD_UNREACHABLE_COPY = 'The cloud model could not be reached.'
+const CLOUD_FAILED_COPY = 'The cloud model could not answer.'
 
 function RetryButton({ onRetry }: { onRetry: () => void }) {
   return (
@@ -42,6 +50,18 @@ function copyOf(error: { code: string; message: string }): { line: string; detai
       return { line: GRAPH_COPY, detail: error.message }
     case 'ANSWER_TIMEOUT':
       return { line: TIMEOUT_COPY, detail: null }
+    case 'CLOUD_NOT_CONFIGURED':
+      return { line: CLOUD_NOT_CONFIGURED_COPY, detail: null }
+    case 'CLOUD_KEY_REFUSED':
+      return { line: CLOUD_KEY_REFUSED_COPY, detail: null }
+    case 'CLOUD_BUSY':
+      return { line: CLOUD_BUSY_COPY, detail: null }
+    case 'CLOUD_BAD_REQUEST':
+      return { line: CLOUD_BAD_REQUEST_COPY, detail: null }
+    case 'CLOUD_UNREACHABLE':
+      return { line: CLOUD_UNREACHABLE_COPY, detail: null }
+    case 'CLOUD_FAILED':
+      return { line: CLOUD_FAILED_COPY, detail: null }
     default:
       return { line: UNKNOWN_COPY, detail: null }
   }

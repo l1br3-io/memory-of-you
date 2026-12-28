@@ -1,5 +1,5 @@
 import { render, screen, within } from '@testing-library/react'
-import type { AnswerBody, Citation } from '../types'
+import type { AnswerBody, Citation, ModelInfo } from '../types'
 import { AnswerView } from './AnswerView'
 import globalCss from '../styles/global.css?raw'
 
@@ -27,10 +27,14 @@ function answer(text: string, citations: Citation[] = []): AnswerBody {
   return { text, citations }
 }
 
+// The model that answered, each way it can be named.
+const LOCAL: ModelInfo = { kind: 'local', name: 'deepseek-r1:7b' }
+const CLOUD: ModelInfo = { kind: 'cloud', name: 'cloud-model' }
+
 // The first test of this area. The answer is model output written over what
 // other people said, and none of it may become markup.
 test('an answer of HTML is shown as its text and makes no element', () => {
-  render(<AnswerView answer={answer('<script>alert(1)</script><img src=x onerror=alert(1)>')} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('<script>alert(1)</script><img src=x onerror=alert(1)>')} />)
 
   const shown = screen.getByText('<script>alert(1)</script><img src=x onerror=alert(1)>')
   expect(shown).toBeVisible()
@@ -41,6 +45,8 @@ test('an answer of HTML is shown as its text and makes no element', () => {
 test('an excerpt holding HTML is shown as its text and makes no element', () => {
   render(
     <AnswerView
+      model={LOCAL}
+      host={null}
       answer={answer('She moved in 2019.', [
         citation({ excerpt: '<a href="javascript:alert(1)">open me</a>' }),
       ])}
@@ -54,7 +60,7 @@ test('an excerpt holding HTML is shown as its text and makes no element', () => 
 // Testing Library collapses the whitespace of an element's text before it
 // compares, so these two tests turn that off: the breaks must be there.
 test('the answer keeps its line breaks, in an element that preserves them', () => {
-  render(<AnswerView answer={answer('She moved in 2019.\n\nThe lease was signed in April.')} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('She moved in 2019.\n\nThe lease was signed in April.')} />)
 
   const shown = screen.getByText('She moved in 2019.\n\nThe lease was signed in April.', {
     collapseWhitespace: false,
@@ -64,7 +70,7 @@ test('the answer keeps its line breaks, in an element that preserves them', () =
 })
 
 test('an excerpt keeps its line breaks, in an element that preserves them', () => {
-  render(<AnswerView answer={answer('At night.', [citation({ excerpt: 'See you\nat nine' })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('At night.', [citation({ excerpt: 'See you\nat nine' })])} />)
 
   const shown = screen.getByText('See you\nat nine', { collapseWhitespace: false })
   expect(shown.textContent).toBe('See you\nat nine')
@@ -74,6 +80,8 @@ test('an excerpt keeps its line breaks, in an element that preserves them', () =
 test('Sources lists one entry per citation, in the order the server sent them', () => {
   render(
     <AnswerView
+      model={LOCAL}
+      host={null}
       answer={answer('In 2019.', [
         citation({ chatId: 1, chatName: 'Anna', messageId: 9, excerpt: 'I signed the lease today.' }),
         citation({
@@ -107,13 +115,13 @@ test('Sources lists one entry per citation, in the order the server sent them', 
 })
 
 test("the owner's own messages are shown as you, and another sender by name", () => {
-  render(<AnswerView answer={answer('In 2019.', [citation()])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('In 2019.', [citation()])} />)
 
   expect(screen.getByText('Anna · you · 12 April 2019')).toBeInTheDocument()
 })
 
 test('a chat without a name is shown by its number', () => {
-  render(<AnswerView answer={answer('In 2019.', [citation({ chatId: 123, chatName: null })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('In 2019.', [citation({ chatId: 123, chatName: null })])} />)
 
   expect(screen.getByText('chat 123 · you · 12 April 2019')).toBeInTheDocument()
 })
@@ -121,31 +129,31 @@ test('a chat without a name is shown by its number', () => {
 // A date is shown in the viewer's zone, and the Vitest config fixes that zone
 // for every test at Asia/Shanghai, where 23:30 UTC is already the next day.
 test("the date is the viewer's: 23:30 UTC on 12 April is 13 April in this zone", () => {
-  render(<AnswerView answer={answer('At night.', [citation({ sentAt: '2019-04-12T23:30:00Z' })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('At night.', [citation({ sentAt: '2019-04-12T23:30:00Z' })])} />)
 
   expect(screen.getByText('Anna · you · 13 April 2019')).toBeInTheDocument()
 })
 
 test('a message without a time has no date in its entry', () => {
-  render(<AnswerView answer={answer('Once.', [citation({ sentAt: null })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Once.', [citation({ sentAt: null })])} />)
 
   expect(screen.getByText('Anna · you')).toBeInTheDocument()
 })
 
 test('a time the page cannot read is shown as the server sent it', () => {
-  render(<AnswerView answer={answer('Once.', [citation({ sentAt: 'yesterday' })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Once.', [citation({ sentAt: 'yesterday' })])} />)
 
   expect(screen.getByText('Anna · you · yesterday')).toBeInTheDocument()
 })
 
 test('an excerpt longer than 200 characters is cut there', () => {
-  render(<AnswerView answer={answer('Long.', [citation({ excerpt: 'x'.repeat(201) })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Long.', [citation({ excerpt: 'x'.repeat(201) })])} />)
 
   expect(screen.getByText('x'.repeat(200))).toBeInTheDocument()
 })
 
 test('an excerpt of exactly 200 characters is shown whole', () => {
-  render(<AnswerView answer={answer('Long.', [citation({ excerpt: 'x'.repeat(200) })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Long.', [citation({ excerpt: 'x'.repeat(200) })])} />)
 
   expect(screen.getByText('x'.repeat(200))).toBeInTheDocument()
 })
@@ -153,14 +161,60 @@ test('an excerpt of exactly 200 characters is shown whole', () => {
 test('an excerpt is cut by code points, as the server cuts it, so no emoji is lost', () => {
   // 150 emoji are 300 UTF-16 code units and 150 code points.
   const emoji = '\u{1F600}'
-  render(<AnswerView answer={answer('Fun.', [citation({ excerpt: emoji.repeat(150) })])} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Fun.', [citation({ excerpt: emoji.repeat(150) })])} />)
 
   expect(screen.getByText(emoji.repeat(150))).toBeInTheDocument()
 })
 
 test('no Sources heading when the answer rests on no message', () => {
-  render(<AnswerView answer={answer('Nothing to cite.')} />)
+  render(<AnswerView model={LOCAL} host={null} answer={answer('Nothing to cite.')} />)
 
   expect(screen.getByText('Nothing to cite.')).toBeInTheDocument()
   expect(screen.queryByRole('heading', { name: 'Sources' })).not.toBeInTheDocument()
+})
+
+// Who answered is said at the end of the answer, after what it rests on: the
+// model on this machine by its name, the cloud model by its name and the host
+// it came from.
+
+test('an answer by the model on this machine ends by saying so, with its name', () => {
+  const { container } = render(
+    <AnswerView model={LOCAL} host={null} answer={answer('In 2019.', [citation()])} />,
+  )
+
+  const line = screen.getByText('Answered by deepseek-r1:7b on this machine.')
+  expect(line).toBeVisible()
+  expect(container.querySelector('.answer')?.lastElementChild).toBe(line)
+})
+
+test('an answer by the cloud model ends by saying so, with its name and the host it came from', () => {
+  const { container } = render(
+    <AnswerView model={CLOUD} host="cloud.example" answer={answer('In 2019.')} />,
+  )
+
+  const line = screen.getByText('Answered by the cloud model cloud-model at cloud.example.')
+  expect(line).toBeVisible()
+  expect(container.querySelector('.answer')?.lastElementChild).toBe(line)
+})
+
+test('a cloud answer whose host the page does not know names the model alone', () => {
+  render(<AnswerView model={CLOUD} host={null} answer={answer('In 2019.')} />)
+
+  expect(screen.getByText('Answered by the cloud model cloud-model.')).toBeVisible()
+})
+
+test('a model name or host holding HTML is shown as its text and makes no element', () => {
+  render(
+    <AnswerView
+      model={{ kind: 'cloud', name: '<img src=x onerror=alert(1)>' }}
+      host="<script>alert(1)</script>"
+      answer={answer('In 2019.')}
+    />,
+  )
+
+  expect(
+    screen.getByText('Answered by the cloud model <img src=x onerror=alert(1)> at <script>alert(1)</script>.'),
+  ).toBeVisible()
+  expect(document.querySelector('img')).toBeNull()
+  expect(document.querySelector('script')).toBeNull()
 })

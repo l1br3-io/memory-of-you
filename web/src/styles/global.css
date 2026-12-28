@@ -203,6 +203,14 @@ h2 {
   overflow-wrap: anywhere;
 }
 
+/* Who gave the answer, said once at its end. */
+.answer-by {
+  margin: 0;
+  font-size: var(--text-14);
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
 /* A refusal: the server's text, and a way to try again where one exists. */
 .refusal {
   display: grid;

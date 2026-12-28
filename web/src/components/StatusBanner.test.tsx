@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import type { Degraded, Failure } from '../types'
+import { CLOUD_ROWS } from '../testing/page'
 import { StatusBanner, type Status } from './StatusBanner'
 
 const TIMEOUT_COPY = 'The model took too long. Try a shorter question.'
@@ -135,6 +136,31 @@ describe('a failed question', () => {
     render(<StatusBanner status={status} />)
 
     expect(screen.getByRole('alert')).toHaveTextContent('Cannot reach the backend. Is just serve running?')
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+  })
+})
+
+// The server's message for a cloud code is never shown, whatever it holds.
+const CLOUD_MESSAGE = 'MARKER-the-server-s-message-for-a-cloud-code-9f3b'
+
+describe('a question that failed on the cloud', () => {
+  test.each(CLOUD_ROWS)('%s shows its own line, and not the server\'s message', (code, line) => {
+    render(
+      <StatusBanner status={{ kind: 'failed', failure: { kind: 'error', code, message: CLOUD_MESSAGE } }} />,
+    )
+
+    const alert = screen.getByRole('alert')
+    expect(within(alert).getByText(line)).toBeVisible()
+    expect(alert).not.toHaveTextContent(CLOUD_MESSAGE)
+    expect(screen.queryByText(CLOUD_MESSAGE)).not.toBeInTheDocument()
+  })
+
+  test.each(CLOUD_ROWS)('%s has no Retry button', (code) => {
+    render(
+      <StatusBanner status={{ kind: 'failed', failure: { kind: 'error', code, message: CLOUD_MESSAGE } }} />,
+    )
+
+    expect(screen.getByRole('alert')).toBeInTheDocument()
     expect(screen.queryByRole('button')).not.toBeInTheDocument()
   })
 })

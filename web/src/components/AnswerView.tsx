@@ -1,5 +1,5 @@
 import { useId } from 'react'
-import type { AnswerBody, Citation } from '../types'
+import type { AnswerBody, Citation, ModelInfo } from '../types'
 
 // The server already cuts an excerpt here, and counts code points as Python
 // does. The page cuts the same way, so an excerpt rich in emoji is not cut
@@ -10,6 +10,11 @@ const DATE_FORMAT: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'long',
 interface AnswerViewProps {
   // The answer of an answered reply: its text and the messages it rests on.
   answer: AnswerBody
+  // The model that gave it, as the reply names it.
+  model: ModelInfo
+  // The cloud's host as the page knew it when the question was asked, shown
+  // by an answer the reply says the cloud gave. Null when none is known.
+  host: string | null
 }
 
 function cut(excerpt: string): string {
@@ -29,6 +34,14 @@ function isText(part: string | undefined): part is string {
   return part !== undefined
 }
 
+// The last line of an answer: who gave it and, for the cloud, where it came
+// from.
+function answeredBy(model: ModelInfo, host: string | null): string {
+  if (model.kind === 'local') return `Answered by ${model.name} on this machine.`
+  const where = host === null ? '' : ` at ${host}`
+  return `Answered by the cloud model ${model.name}${where}.`
+}
+
 function Source({ citation }: { citation: Citation }) {
   const chat = citation.chatName || `chat ${citation.chatId}`
   const sender = citation.sender === 'me' ? 'you' : citation.sender
@@ -42,7 +55,7 @@ function Source({ citation }: { citation: Citation }) {
   )
 }
 
-export function AnswerView({ answer }: AnswerViewProps) {
+export function AnswerView({ answer, model, host }: AnswerViewProps) {
   const headingId = useId()
 
   return (
@@ -58,6 +71,7 @@ export function AnswerView({ answer }: AnswerViewProps) {
           </ol>
         </section>
       )}
+      <p className="answer-by">{answeredBy(model, host)}</p>
     </div>
   )
 }

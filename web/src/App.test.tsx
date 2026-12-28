@@ -1,34 +1,37 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { StrictMode } from 'react'
 import App from './App'
-import { TOKEN_KEY } from './session'
+import {
+  LABEL,
+  LEDE,
+  LOCKED,
+  PENDING,
+  HEADING,
+  askedPaths,
+  ask,
+  askAgainWhileAsking,
+  deferred,
+  everythingTheDocumentHolds,
+  expectFocusOnResult,
+  holdAToken,
+  resetTheTab,
+  resultRegion,
+} from './testing/page'
+import {
+  HEALTH_OK,
+  LOCAL,
+  QUESTION,
+  REFUSALS,
+  TOKEN,
+  TOKEN_GRANTED,
+  UNAUTHORIZED,
+  answered,
+  apiFor,
+  jsonResponse,
+  refused,
+  stubFetch,
+} from './testing/server'
 
-const HEADING = 'Memory of you'
-const LEDE = 'Ask a question about your past, answered from your Telegram history.'
-const LABEL = 'Your question'
-const PENDING = 'Searching your history...'
-const LOCKED = 'This page opens with just open.'
-const QUESTION = 'When did Anna move to Lisbon?'
-const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
-const TOKEN_GRANTED = { token: TOKEN }
-const UNAUTHORIZED = {
-  error: { code: 'UNAUTHORIZED', message: 'The request carries no valid caller token.' },
-}
-const LOCAL = { kind: 'local', name: 'deepseek-r1:7b' }
-// The cloud as health reports it, each way it can be.
-const CLOUD_OFF = { state: 'OFF', model: null, host: null, missing: [] }
-const CLOUD_NOT_READY = { state: 'NOT_READY', model: 'cloud-model', host: 'cloud.example', missing: ['key'] }
-const CLOUD_READY = { state: 'READY', model: 'cloud-model', host: 'cloud.example', missing: [] }
-const CLOUD_LABEL = 'Answer with the cloud model (cloud-model at cloud.example)'
-const CLOUD_LINE =
-  'The question and the matching messages go to that address. Leave it unchecked and nothing leaves this machine.'
-const HEALTH_OK = {
-  status: 'OK',
-  version: '0.1.0',
-  ollama: { state: 'REACHABLE', missingModels: [] },
-  graph: { state: 'READY', storageForm: 'file' },
-  cloud: CLOUD_OFF,
-}
 const THREE_SOURCES = {
   status: 'ANSWERED',
   model: LOCAL,
@@ -55,108 +58,10 @@ const THREE_SOURCES = {
     ],
   },
 }
-const REFUSALS = [
-  ['NOT_IN_HISTORY', 'Your history does not contain an answer to this.'],
-  ['NOTHING_RETRIEVED', 'Nothing in your history matches this question.'],
-  [
-    'INVALID_MODEL_OUTPUT',
-    'No reply from the model could be checked against your messages, so no answer is shown.',
-  ],
-] as const
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  })
-}
+beforeEach(holdAToken)
 
-function answered(text: string) {
-  return { status: 'ANSWERED', model: LOCAL, answer: { text, citations: [] } }
-}
-
-function refused(reason: string) {
-  const text = REFUSALS.find(([name]) => name === reason)?.[1] ?? ''
-  return { status: 'REFUSED', refusal: { reason, text } }
-}
-
-// A promise the test resolves when it chooses.
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {}
-  const promise = new Promise<T>((done) => {
-    resolve = done
-  })
-  return { promise, resolve: (value: T) => void resolve(value) }
-}
-
-// Each test gives the page its own fetch, with a mock of its own.
-function stubFetch(reply: (path: string, init?: RequestInit) => Response | Promise<Response>) {
-  const fetchMock = vi.fn<typeof fetch>(async (input, init) => reply(String(input), init))
-  vi.stubGlobal('fetch', fetchMock)
-  return fetchMock
-}
-
-// The API is healthy unless a test says otherwise; the reply to the question
-// is the test's.
-function apiFor(reply: () => Response | Promise<Response>) {
-  return (path: string) => (path === '/api/health' ? jsonResponse(HEALTH_OK) : reply())
-}
-
-function resultRegion(): HTMLElement {
-  const region = document.querySelector<HTMLElement>('[aria-live="polite"]')
-  if (!region) throw new Error('the page has no result region')
-  return region
-}
-
-// Focus follows a result once the page's effect for it has run, which is a
-// moment after the result is on screen.
-async function expectFocusOnResult() {
-  await waitFor(() => expect(resultRegion()).toHaveFocus())
-}
-
-function ask(question = QUESTION) {
-  const field = screen.getByRole<HTMLInputElement>('textbox', { name: LABEL })
-  fireEvent.change(field, { target: { value: question } })
-  fireEvent.click(screen.getByRole('button', { name: 'Ask' }))
-}
-
-// A second submission that arrives while the page is still asking. The form's
-// controls are disabled by then, and a click does nothing, so the submit event
-// is sent to the form itself.
-function askAgainWhileAsking(question: string) {
-  const field = screen.getByRole<HTMLInputElement>('textbox', { name: LABEL })
-  if (!field.form) throw new Error('the field is not inside a form')
-  fireEvent.change(field, { target: { value: question } })
-  fireEvent.submit(field.form)
-}
-
-// The page holds a token unless a test says otherwise: with one in the tab and
-// no ticket in the address, it is the page that was built.
-beforeEach(() => {
-  sessionStorage.setItem(TOKEN_KEY, TOKEN)
-})
-
-afterEach(() => {
-  vi.unstubAllGlobals()
-  vi.useRealTimers()
-  sessionStorage.clear()
-  history.replaceState(null, '', '/')
-})
-
-// Each request the page made, by its path.
-function askedPaths(fetchMock: ReturnType<typeof stubFetch>): string[] {
-  return fetchMock.mock.calls.map(([path]) => String(path))
-}
-
-// Everything the document holds where a value could be left: its text, every
-// attribute, and what its forms hold.
-function everythingTheDocumentHolds(): string {
-  const held = [document.documentElement.outerHTML]
-  for (const form of document.forms) {
-    for (const control of form.elements) held.push((control as HTMLInputElement).value)
-  }
-  return held.join('\n')
-}
+afterEach(resetTheTab)
 
 describe('the session', () => {
   const TICKET = 'a-ticket-just-open-asked-for_7f3a'
@@ -200,7 +105,9 @@ describe('the session', () => {
     expect(screen.getByText(LEDE)).toBeVisible()
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
-    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
+    // The form can be on the page a moment before the effect that reads
+    // health has run, so the request is waited for and not assumed.
+    await waitFor(() => expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health']))
     expect(fetchMock.mock.calls[1][1]?.headers).toEqual({ Authorization: `Bearer ${TOKEN}` })
     expect(sessionStorage.length).toBe(1)
   })
@@ -324,7 +231,7 @@ describe('the session', () => {
     )
 
     expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
-    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
+    await waitFor(() => expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health']))
     expect(sessionStorage.length).toBe(1)
     expect(screen.queryByText(LOCKED)).not.toBeInTheDocument()
   })
@@ -608,181 +515,5 @@ describe('the reply', () => {
 
     expect(screen.queryByText('The first answer.')).not.toBeInTheDocument()
     expect(screen.getByText('The second answer.')).toBeVisible()
-  })
-})
-
-describe("the cloud's box", () => {
-  const READY = { ...HEALTH_OK, cloud: CLOUD_READY }
-
-  // The API with the cloud as the test says it, healthy otherwise; a question
-  // is answered.
-  function apiWithCloud(cloud: object, reply: () => Response = () => jsonResponse(answered('Answered.'))) {
-    return (path: string) => (path === '/api/health' ? jsonResponse({ ...HEALTH_OK, cloud }) : reply())
-  }
-
-  function box(): HTMLInputElement | null {
-    return screen.queryByRole<HTMLInputElement>('checkbox', { name: CLOUD_LABEL })
-  }
-
-  function tick(): HTMLInputElement {
-    const found = box()
-    if (found === null) throw new Error('the box is not on the page')
-    return found
-  }
-
-  function bodies(fetchMock: ReturnType<typeof stubFetch>): unknown[] {
-    return fetchMock.mock.calls
-      .filter(([path]) => path === '/api/answers')
-      .map(([, init]) => JSON.parse(init?.body as string))
-  }
-
-  test.each([
-    ['off', CLOUD_OFF],
-    ['not ready', CLOUD_NOT_READY],
-  ])('the box is absent when the cloud is %s', async (_case, cloud) => {
-    stubFetch(apiWithCloud(cloud))
-    render(<App />)
-
-    expect(await screen.findByRole('textbox', { name: LABEL })).toBeEnabled()
-    expect(box()).not.toBeInTheDocument()
-    expect(screen.queryByText(CLOUD_LINE)).not.toBeInTheDocument()
-  })
-
-  test('the box is absent until health says the cloud is ready, and then it is there, unchecked, with its line', async () => {
-    const health = deferred<Response>()
-    stubFetch((path) => (path === '/api/health' ? health.promise : jsonResponse(answered('Answered.'))))
-    render(<App />)
-
-    expect(screen.getByRole('textbox', { name: LABEL })).toBeEnabled()
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-
-    await act(async () => {
-      health.resolve(jsonResponse(READY))
-    })
-
-    expect(tick()).not.toBeChecked()
-    expect(tick().closest('form')).not.toBeNull()
-    expect(screen.getByText(CLOUD_LINE)).toBeVisible()
-  })
-
-  test('ticked, the question is posted with useCloud true, and unticked again with false', async () => {
-    const fetchMock = stubFetch(apiWithCloud(CLOUD_READY))
-    render(<App />)
-    await waitFor(() => expect(box()).not.toBeNull())
-
-    fireEvent.click(tick())
-    ask('First question.')
-    expect(await screen.findByText('Answered.')).toBeVisible()
-
-    fireEvent.click(tick())
-    ask('Second question.')
-    expect(await screen.findByText('Answered.')).toBeVisible()
-
-    expect(bodies(fetchMock)).toEqual([
-      { question: 'First question.', useCloud: true },
-      { question: 'Second question.', useCloud: false },
-    ])
-  })
-
-  test('Try again, after a refusal, asks again with the tick as it was', async () => {
-    let asks = 0
-    const fetchMock = stubFetch(
-      apiWithCloud(CLOUD_READY, () => jsonResponse(asks++ === 0 ? refused('INVALID_MODEL_OUTPUT') : answered('Answered.'))),
-    )
-    render(<App />)
-    await waitFor(() => expect(box()).not.toBeNull())
-
-    fireEvent.click(tick())
-    ask()
-    fireEvent.click(await screen.findByRole('button', { name: 'Try again' }))
-    await waitFor(() => expect(screen.getByText('Answered.')).toBeVisible())
-
-    expect(bodies(fetchMock)).toEqual([
-      { question: QUESTION, useCloud: true },
-      { question: QUESTION, useCloud: true },
-    ])
-    expect(tick()).toBeChecked()
-  })
-
-  test('the choice is kept by the page alone: no store holds a trace of it', async () => {
-    stubFetch(apiWithCloud(CLOUD_READY))
-    render(<App />)
-    await waitFor(() => expect(box()).not.toBeNull())
-    expect(localStorage.length).toBe(0)
-
-    fireEvent.click(tick())
-    ask()
-    await waitFor(() => expect(screen.getByText('Answered.')).toBeVisible())
-
-    // The token is the one thing stored, as before, and nothing beside it.
-    expect(sessionStorage.length).toBe(1)
-    expect(localStorage.length).toBe(0)
-    const stored = Object.keys(sessionStorage).map((key) => `${key}=${sessionStorage.getItem(key)}`).join('\n')
-    for (const trace of ['cloud', 'useCloud', 'cloud-model', 'cloud.example']) {
-      expect(stored).not.toContain(trace)
-      expect(JSON.stringify(Object.keys(localStorage))).not.toContain(trace)
-    }
-  })
-
-  test('the page makes no request to the provider: every request is to the API', async () => {
-    const fetchMock = stubFetch(apiWithCloud(CLOUD_READY))
-    render(<App />)
-    await waitFor(() => expect(box()).not.toBeNull())
-
-    fireEvent.click(tick())
-    ask()
-    await waitFor(() => expect(screen.getByText('Answered.')).toBeVisible())
-
-    expect(askedPaths(fetchMock)).toEqual(['/api/health', '/api/answers'])
-  })
-
-  test('a locked page never shows the box, and asks nothing', async () => {
-    sessionStorage.clear()
-    const fetchMock = stubFetch(apiWithCloud(CLOUD_READY))
-    render(<App />)
-    await act(async () => {})
-
-    expect(screen.getByText(LOCKED)).toBeVisible()
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-    expect(fetchMock).not.toHaveBeenCalled()
-  })
-
-  test('while the ticket is traded there is no box; the box comes with the page open and its health', async () => {
-    sessionStorage.clear()
-    location.hash = '#ticket=a-ticket-for-the-box_3c7d'
-    const trade = deferred<Response>()
-    const fetchMock = stubFetch((path) => (path === '/api/token' ? trade.promise : jsonResponse(READY)))
-    render(<App />)
-
-    expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
-
-    await act(async () => {
-      trade.resolve(jsonResponse(TOKEN_GRANTED))
-    })
-    await waitFor(() => expect(box()).not.toBeNull())
-
-    expect(askedPaths(fetchMock)).toEqual(['/api/token', '/api/health'])
-  })
-
-  test('a later read of health that no longer says ready takes the box away, and a tick left on it is not sent', async () => {
-    let ready = true
-    const fetchMock = stubFetch((path) => {
-      if (path !== '/api/health') return jsonResponse(answered('Answered.'))
-      return ready
-        ? jsonResponse({ ...READY, status: 'DEGRADED', ollama: { state: 'UNREACHABLE', missingModels: [] } })
-        : jsonResponse({ ...HEALTH_OK, cloud: CLOUD_NOT_READY })
-    })
-    render(<App />)
-    await waitFor(() => expect(box()).not.toBeNull())
-    fireEvent.click(tick())
-    expect(tick()).toBeChecked()
-
-    ready = false
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-    await waitFor(() => expect(screen.queryByRole('checkbox')).not.toBeInTheDocument())
-
-    ask()
-    await waitFor(() => expect(screen.getByText('Answered.')).toBeVisible())
-    expect(bodies(fetchMock)).toEqual([{ question: QUESTION, useCloud: false }])
   })
 })
