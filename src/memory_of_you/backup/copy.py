@@ -326,7 +326,9 @@ def _read_back(
 
 
 def _remove_partial(partial: Path) -> None:
-    """The only removal a run makes: what this run itself made, and nothing else."""
+    """The only removal a run makes: what this run itself made, and nothing else. A partial directory that is not there, because its name could not be taken off again, has nothing to remove."""
+    if not os.path.lexists(partial):
+        return
     try:
         shutil.rmtree(partial)
     except OSError:

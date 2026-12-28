@@ -23,6 +23,7 @@ from memory_of_you.backup.manifest import (
     escaped,
     io_hint,
     io_message,
+    name_in_place,
     read_manifest,
     refusal_of,
     writing,
@@ -104,7 +105,7 @@ def restore_backup(
         doing = "reading the written files back"
         _read_back(partial, files, manifest)
         doing = "renaming the partial directory into place"
-        os.rename(partial, into)
+        name_in_place(partial, into, code=RESTORE_IO, command="restore")
     except BaseException as failure:  # noqa: BLE001
         if begun:
             _remove_partial(partial)
@@ -253,7 +254,9 @@ def _read_back(partial: Path, files: list, manifest: dict) -> None:
 
 
 def _remove_partial(partial: Path) -> None:
-    """The only removal a restore makes: what this run itself made, and nothing else."""
+    """The only removal a restore makes: what this run itself made, and nothing else. A partial directory that is not there, because its name could not be taken off again, has nothing to remove."""
+    if not os.path.lexists(partial):
+        return
     try:
         shutil.rmtree(partial)
     except OSError:

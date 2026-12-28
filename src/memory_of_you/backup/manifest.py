@@ -123,10 +123,11 @@ def write_manifest(
     graph_relative: str,
     journal_relative: str | None,
 ) -> BackupReport:
-    """Write the manifest into the partial directory, then rename it to the destination.
+    """Write the manifest into the partial directory, then give the partial directory its name, durably.
 
-    The manifest is written last, with mode `0o600`, and synced; the rename
-    stays inside one parent, so it stays on one filesystem.
+    The manifest is written last, with mode `0o600`, and synced; then every
+    directory is synced and the partial directory is renamed to the
+    destination, inside one parent, so it stays on one filesystem.
     """
     files = [
         {"path": entry.path, "bytes": entry.bytes, "sha256": digests[entry.path]}
@@ -148,13 +149,78 @@ def write_manifest(
         handle.write("\n")
         handle.flush()
         os.fsync(handle.fileno())
-    os.rename(partial, destination)
+    name_in_place(partial, destination, code=IO, command="backup")
     return BackupReport(
         len(files),
         episodes,
         sum(entry.bytes for entry in listing),
         destination,
     )
+
+
+def name_in_place(partial: Path, destination: Path, *, code: str, command: str) -> None:
+    """Make what the run made durable, give it its name, then make the name durable.
+
+    Every directory under the partial directory is synced, deepest first, and
+    then the partial directory itself, so that what each directory holds is on
+    disk before the entry that names it. After the rename, the destination's
+    parent is synced, so that the name itself is on disk. A parent that cannot
+    be synced has the name taken off again, and the run's edge removes the
+    partial directory as after any failure: nothing is left that a later run
+    would take for a backup.
+    """
+    directories = sorted(
+        (Path(root) for root, _, _ in os.walk(partial, onerror=_unreadable)),
+        key=lambda directory: (
+            -len(directory.relative_to(partial).parts),
+            directory.as_posix(),
+        ),
+    )
+    for directory in directories:
+        if directory == partial:
+            named = f"The partial directory {partial.name}"
+        else:
+            named = directory.relative_to(partial).as_posix()
+        _sync_directory(directory, named, code, command)
+    os.rename(partial, destination)
+    try:
+        _sync_directory(destination.parent, "The destination's parent", code, command)
+    except BackupError:
+        try:
+            os.rename(destination, partial)
+        except OSError:
+            raise BackupError(
+                code,
+                f"{destination.name} was named, its name could not be made on disk, "
+                f"and it could not be taken off again: {destination.name} is left in "
+                "place, and is not a backup",
+                f"Remove {destination.name} by hand, then run the {command} again",
+                began=True,
+            ) from None
+        raise
+
+
+def _unreadable(failure: OSError) -> None:
+    """`os.walk` hands a directory it could not read to this, and goes on when it returns: a directory left unsynced is not the run's to pass over."""
+    raise failure
+
+
+def _sync_directory(directory: Path, named: str, code: str, command: str) -> None:
+    """Open a directory and sync it, so that what it holds is on disk; a failure names it and the system's reason."""
+    try:
+        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as failure:
+        reason = failure.strerror or "a reason the system did not name"
+        raise BackupError(
+            code,
+            f"{named} could not be synced: {reason}",
+            io_hint(failure, command),
+            began=True,
+        ) from None
 
 
 def read_manifest(backup_dir: Path) -> dict:

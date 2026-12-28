@@ -3,6 +3,7 @@
 import errno
 import io
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -21,12 +22,13 @@ from tests.memory_of_you.backup.test_copy import (
     destination,
     fake_writer,
     partial_of,
+    record_durability,
     refused,
     sources,
     stub_engine,
 )
 from tests.memory_of_you.backup.test_manifest import a_backup
-from tests.memory_of_you.backup.test_restore import into
+from tests.memory_of_you.backup.test_restore import a_nested_backup, into
 
 
 def exit_code_of(command) -> int:
@@ -484,3 +486,209 @@ def test_system_exit_and_generator_exit_are_raised_again_after_a_restore_s_remov
 
     assert raised.value is leaving
     assert not into(tmp_path).with_name("into.partial").exists()
+
+
+# Amendment A7: every directory the run made is synced before it is named.
+
+
+def directories_cannot_be_synced(monkeypatch) -> None:
+    """The system refuses to sync any directory, and syncs a file as before."""
+    real_fsync = os.fsync
+
+    def failing(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", failing)
+
+
+def test_a_directory_that_cannot_be_synced_is_an_io_failure_that_names_it(
+    tmp_path, monkeypatch, capsys
+):
+    """The deepest directory is the first the run syncs, and here it refuses: nothing is named a backup."""
+    settings = sources(tmp_path)
+    (settings.data_dir / "sub" / "deep").mkdir(parents=True)
+    (settings.data_dir / "sub" / "deep" / "note.txt").write_bytes(b"note")
+    stub_engine(monkeypatch)
+    directories_cannot_be_synced(monkeypatch)
+    at_the_command_line(monkeypatch, settings)
+
+    assert exit_code_of(lambda: backup([str(destination(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "moy-backup: sub/deep could not be synced: Input/output error\n"
+    )
+    assert "Hint: Run the backup again" in err
+    assert SENTINEL not in err
+    assert not destination(tmp_path).exists()
+    assert not partial_of(destination(tmp_path)).exists()
+
+
+def test_a_directory_a_restore_cannot_sync_is_an_io_failure_that_names_it(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_nested_backup(tmp_path, monkeypatch)
+    directories_cannot_be_synced(monkeypatch)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "moy-restore: sub/deep could not be synced: Input/output error\n"
+    )
+    assert "Hint: Run the restore again" in err
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_parent_that_cannot_be_synced_takes_the_name_off_again(
+    tmp_path, monkeypatch, capsys
+):
+    """After the rename only the parent is left to sync. When it refuses, the name is not on disk, so it is taken off, and the run removes what it made as after any failure."""
+    settings = sources(tmp_path)
+    stub_engine(monkeypatch)
+    seen = record_durability(monkeypatch)
+    real_fsync = os.fsync
+
+    def failing(descriptor):
+        if seen["paths"].get(descriptor) == destination(tmp_path).parent:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", failing)
+    at_the_command_line(monkeypatch, settings)
+
+    assert exit_code_of(lambda: backup([str(destination(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "moy-backup: The destination's parent could not be synced: Input/output error\n"
+    )
+    assert not destination(tmp_path).exists()
+    assert not partial_of(destination(tmp_path)).exists()
+    assert [entry.name for entry in tmp_path.iterdir()] == ["data"]
+
+
+def test_a_restore_whose_parent_cannot_be_synced_takes_the_name_off_again(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_nested_backup(tmp_path, monkeypatch)
+    seen = record_durability(monkeypatch)
+    real_fsync = os.fsync
+
+    def failing(descriptor):
+        if seen["paths"].get(descriptor) == into(tmp_path).parent:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", failing)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(into(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "moy-restore: The destination's parent could not be synced: Input/output error\n"
+    )
+    assert not into(tmp_path).exists()
+    assert not into(tmp_path).with_name("into.partial").exists()
+
+
+def test_a_name_that_cannot_be_taken_off_again_is_said_to_be_left_in_place(
+    tmp_path, monkeypatch, capsys
+):
+    """The parent's sync fails and the name sticks: the one state a run can leave a destination behind in, and it says so, so that nobody takes it for a backup."""
+    settings = sources(tmp_path)
+    stub_engine(monkeypatch)
+    seen = record_durability(monkeypatch)
+    target = destination(tmp_path)
+    real_fsync, real_rename = os.fsync, os.rename
+
+    def failing(descriptor):
+        if seen["paths"].get(descriptor) == target.parent:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fsync(descriptor)
+
+    def refusing(source, new, *args, **kwargs):
+        if Path(os.fspath(source)) == target:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(source))
+        return real_rename(source, new, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", failing)
+    monkeypatch.setattr(os, "rename", refusing)
+    at_the_command_line(monkeypatch, settings)
+
+    assert exit_code_of(lambda: backup([str(target)])) == 1
+
+    err = capsys.readouterr().err
+    assert err == (
+        f"moy-backup: {target.name} was named, its name could not be made on disk, "
+        f"and it could not be taken off again: {target.name} is left in place, and "
+        "is not a backup\n"
+        f"Hint: Remove {target.name} by hand, then run the backup again\n"
+    )
+    assert target.is_dir()
+    assert not partial_of(target).exists()
+
+
+def test_a_restore_name_that_cannot_be_taken_off_again_is_said_to_be_left_in_place(
+    tmp_path, monkeypatch, capsys
+):
+    backup_dir = a_nested_backup(tmp_path, monkeypatch)
+    seen = record_durability(monkeypatch)
+    target = into(tmp_path)
+    real_fsync, real_rename = os.fsync, os.rename
+
+    def failing(descriptor):
+        if seen["paths"].get(descriptor) == target.parent:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return real_fsync(descriptor)
+
+    def refusing(source, new, *args, **kwargs):
+        if Path(os.fspath(source)) == target:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(source))
+        return real_rename(source, new, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fsync", failing)
+    monkeypatch.setattr(os, "rename", refusing)
+
+    assert exit_code_of(lambda: restore([str(backup_dir), str(target)])) == 1
+
+    err = capsys.readouterr().err
+    assert err == (
+        f"moy-restore: {target.name} was named, its name could not be made on disk, "
+        f"and it could not be taken off again: {target.name} is left in place, and "
+        "is not a backup\n"
+        f"Hint: Remove {target.name} by hand, then run the restore again\n"
+    )
+    assert target.is_dir()
+    assert not target.with_name("into.partial").exists()
+
+
+def test_a_directory_the_walk_cannot_read_is_refused_rather_than_skipped(
+    tmp_path, monkeypatch, capsys
+):
+    """A directory the walk could not read would have gone unsynced and unsaid: the run refuses instead."""
+    settings = sources(tmp_path)
+    (settings.data_dir / "sub").mkdir()
+    (settings.data_dir / "sub" / "note.txt").write_bytes(b"note")
+    stub_engine(monkeypatch)
+    partial = partial_of(destination(tmp_path))
+    real_scandir = os.scandir
+
+    def refusing(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fspath(path)) == partial / "sub":
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", refusing)
+    at_the_command_line(monkeypatch, settings)
+
+    assert exit_code_of(lambda: backup([str(destination(tmp_path))])) == 1
+
+    err = capsys.readouterr().err
+    assert "moy-backup: sub could not be written or read back: Permission denied" in err
+    assert SENTINEL not in err
+    assert not destination(tmp_path).exists()
+    assert not partial_of(destination(tmp_path)).exists()

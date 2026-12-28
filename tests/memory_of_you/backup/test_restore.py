@@ -1,5 +1,6 @@
 """The restore's destination, its command line, and its writing half: nothing is written before the whole backup is checked, what is written is verified, and a refusal leaves nothing behind. Every test works on directories it made itself."""
 
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -18,7 +19,9 @@ from memory_of_you.ingest import IngestSettings
 from tests.memory_of_you.backup.test_copy import (
     a_free_space_of,
     hold_a_wal_journal_open,
+    record_durability,
     snapshot,
+    stub_engine,
 )
 from tests.memory_of_you.backup.test_manifest import a_backup
 from tests.memory_of_you.backup.test_verify import real_sources
@@ -358,3 +361,56 @@ def test_a_destination_inside_the_backup_directory_is_refused_and_the_backup_unt
     )
     assert not target.exists()
     assert snapshot(backup) == before
+
+
+def a_nested_backup(tmp_path, monkeypatch) -> Path:
+    """A backup the restore takes all the way, with a file under two directories: the engine counts nothing."""
+    monkeypatch.setenv("MOY_DATA_DIR", str(tmp_path / "data"))
+    stub_engine(monkeypatch)
+    backup, manifest = a_backup(tmp_path, episodes=0)
+    nested = {"sub/deep/note.txt": b"note", "other/x.txt": b"x"}
+    for path, content in nested.items():
+        (backup / path).parent.mkdir(parents=True, exist_ok=True)
+        (backup / path).write_bytes(content)
+        manifest["files"].append(
+            {
+                "path": path,
+                "bytes": len(content),
+                "sha256": hashlib.sha256(content).hexdigest(),
+            }
+        )
+    (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return backup
+
+
+def test_a_restore_syncs_every_directory_before_its_rename_and_the_parent_after(
+    tmp_path, monkeypatch
+):
+    """Amendment A7 on the restore: what a backup does before and after its rename."""
+    backup = a_nested_backup(tmp_path, monkeypatch)
+    seen = record_durability(monkeypatch)
+
+    assert restore([str(backup), str(into(tmp_path))]) == 0
+
+    target = into(tmp_path)
+    partial = target.with_name("into.partial")
+    synced = seen["events"]
+    under = [
+        path
+        for kind, path in synced
+        if kind == "sync"
+        and path in seen["directories"]
+        and (path == partial or path.is_relative_to(partial))
+    ]
+    # Deepest first, then the partial directory itself, all before the rename.
+    assert under == [
+        partial / "sub" / "deep",
+        partial / "other",
+        partial / "sub",
+        partial,
+    ]
+    renamed = synced.index(("rename", target))
+    assert ("sync", tmp_path) not in synced[:renamed]
+    # The destination's parent after it.
+    assert synced[renamed + 1 :] == [("sync", tmp_path)]
+    assert (target / "sub" / "deep" / "note.txt").read_bytes() == b"note"

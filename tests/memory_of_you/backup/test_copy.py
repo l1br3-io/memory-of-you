@@ -385,6 +385,34 @@ def partial_of(destination: Path) -> Path:
     return destination.with_name(destination.name + ".partial")
 
 
+def record_durability(monkeypatch) -> dict:
+    """What the run did to put its output on disk, in one order: every open through `os.open` with its path and flags, every sync with the path of what was synced, and every rename. A path opened on a directory is among `directories`."""
+    real_open, real_fsync, real_rename = os.open, os.fsync, os.rename
+    seen = {"opened": [], "events": [], "paths": {}, "directories": set()}
+
+    def opening(path, flags, *args, **kwargs):
+        descriptor = real_open(path, flags, *args, **kwargs)
+        opened = Path(os.fspath(path))
+        seen["paths"][descriptor] = opened
+        seen["opened"].append((opened, flags))
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            seen["directories"].add(opened)
+        return descriptor
+
+    def syncing(descriptor):
+        seen["events"].append(("sync", seen["paths"].get(descriptor)))
+        return real_fsync(descriptor)
+
+    def renaming(source, target, *args, **kwargs):
+        seen["events"].append(("rename", Path(os.fspath(target))))
+        return real_rename(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opening)
+    monkeypatch.setattr(os, "fsync", syncing)
+    monkeypatch.setattr(os, "rename", renaming)
+    return seen
+
+
 def test_a_writer_appending_between_the_passes_is_exit_1_with_the_serve_hint(
     tmp_path, monkeypatch, capsys
 ):
@@ -483,10 +511,7 @@ def test_the_copy_pass_makes_its_private_modes_reads_in_chunks_and_syncs(
     # whole-file reads are not the chunked reads this test is about.
     before = snapshot(settings.data_dir)
     monkeypatch.setattr(io, "open", recording)
-    synced: list[int] = []
-    monkeypatch.setattr(
-        copy_module.os, "fsync", lambda descriptor: synced.append(descriptor)
-    )
+    seen = record_durability(monkeypatch)
 
     make_backup(settings, destination(tmp_path))
 
@@ -504,12 +529,73 @@ def test_the_copy_pass_makes_its_private_modes_reads_in_chunks_and_syncs(
     assert reads
     assert all(0 <= taken <= 2 for taken in reads)
     assert sum(reads) == 2 * len(GRAPH_BYTES)
-    # Two copied files, and the manifest that Task 4 writes last, are each synced.
-    assert len(synced) == 3
-    assert not partial_of(destination(tmp_path)).exists()
+    # Two copied files, and the manifest that Task 4 writes last, are each
+    # synced; the partial directory follows them, and the destination's parent
+    # follows the rename.
+    partial = partial_of(destination(tmp_path))
+    assert seen["events"] == [
+        ("sync", partial / "graph.rl"),
+        ("sync", partial / "ingest.db"),
+        ("sync", partial / "manifest.json"),
+        ("sync", partial),
+        ("rename", made),
+        ("sync", tmp_path),
+    ]
+    assert not partial.exists()
     assert snapshot(settings.data_dir) == before
     assert SENTINEL not in capsys.readouterr().out
     assert SENTINEL not in caplog.text
+
+
+def test_every_directory_is_synced_deepest_first_then_the_parent_after_the_rename(
+    tmp_path, monkeypatch
+):
+    """The first test of the area (P17): the files were synced and no directory was, so after a power loss the name could be on disk without the entries it needs."""
+    settings = sources(tmp_path)
+    (settings.data_dir / "sub" / "deep").mkdir(parents=True)
+    (settings.data_dir / "sub" / "deep" / "note.txt").write_bytes(b"note")
+    (settings.data_dir / "other").mkdir()
+    (settings.data_dir / "other" / "x.txt").write_bytes(b"x")
+    stub_engine(monkeypatch)
+    seen = record_durability(monkeypatch)
+
+    make_backup(settings, destination(tmp_path))
+
+    made = destination(tmp_path)
+    partial = partial_of(made)
+    assert made.is_dir()
+    synced = seen["events"]
+    under = [
+        path
+        for kind, path in synced
+        if kind == "sync"
+        and path in seen["directories"]
+        and (path == partial or path.is_relative_to(partial))
+    ]
+    # Deepest first, then the partial directory itself.
+    assert under == [
+        partial / "sub" / "deep",
+        partial / "other",
+        partial / "sub",
+        partial,
+    ]
+    # All of them before the rename, and the parent after it.
+    renamed = synced.index(("rename", made))
+    assert synced[:renamed].count(("sync", partial)) == 1
+    assert ("sync", tmp_path) not in synced[:renamed]
+    assert synced[renamed + 1 :] == [("sync", tmp_path)]
+    # A directory is opened as one, where `os.O_DIRECTORY` exists.
+    assert [flags for path, flags in seen["opened"] if path == partial] == [
+        os.O_RDONLY | os.O_DIRECTORY
+    ]
+
+    # Where it does not exist, the directory is opened without it.
+    monkeypatch.delattr(os, "O_DIRECTORY")
+    make_backup(settings, tmp_path / "again")
+
+    again = tmp_path / "again.partial"
+    assert (tmp_path / "again" / "other" / "x.txt").read_bytes() == b"x"
+    assert [flags for path, flags in seen["opened"] if path == again] == [os.O_RDONLY]
 
 
 def test_a_nested_file_lands_with_its_directories_in_the_private_modes(
