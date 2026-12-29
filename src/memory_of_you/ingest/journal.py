@@ -229,7 +229,7 @@ def open_journal(
             failure = _other_source(source)
         elif _stored(connection, LIMITS_KEY) is None and _holds_episodes(connection):
             # Made before the limits were pinned, so it cannot say which it was written under.
-            failure = _other_limits(settings, None, limits)
+            failure = _other_limits(path, settings, source, None, limits)
         else:
             with connection:
                 connection.executemany(
@@ -246,9 +246,9 @@ def open_journal(
     except (OSError, sqlite3.Error):
         failure = _unavailable(path)
     if failure is None and stored != fingerprint:
-        failure = _changed(settings)
+        failure = _changed(path, settings, source)
     if failure is None and stored_limits != limits:
-        failure = _other_limits(settings, stored_limits, limits)
+        failure = _other_limits(path, settings, source, stored_limits, limits)
     if failure is not None:
         if connection is not None:
             connection.close()
@@ -296,12 +296,23 @@ def _unavailable(path: Path) -> IngestError:
     )
 
 
-def _changed(settings: IngestSettings) -> IngestError:
+def _changed(path: Path, settings: IngestSettings, source: str) -> IngestError:
+    """`EXPORT_CHANGED`: the journal was made from another export of this source."""
     return IngestError(
         "EXPORT_CHANGED",
         "The journal belongs to another export",
-        f"Remove {settings.journal_file} and {settings.graph_file} to start over",
+        _start_over(path, settings, source, "what changed"),
     )
+
+
+def _start_over(path: Path, settings: IngestSettings, source: str, changed: str) -> str:
+    """How a refused run's hint says to start over. Telegram's names the journal and the graph to remove, as it always has. Another source's names its own journal alone: one graph holds every source, so there is no graph to remove, and catching up with the change is `incremental-ingest`'s."""
+    if source != TELEGRAM_ID:
+        return (
+            f"Catching up with {changed} comes with incremental-ingest;"
+            f" {path} belongs to what was ingested first"
+        )
+    return f"Remove {settings.journal_file} and {settings.graph_file} to start over"
 
 
 def _other_source(source: str) -> IngestError:
@@ -314,7 +325,11 @@ def _other_source(source: str) -> IngestError:
 
 
 def _other_limits(
-    settings: IngestSettings, written_under: str | None, limits: str
+    path: Path,
+    settings: IngestSettings,
+    source: str,
+    written_under: str | None,
+    limits: str,
 ) -> IngestError:
     """`LIMITS_CHANGED` (owner ruling 2026-12-23): the journal was written under other episode limits, or under ones it does not record."""
     under = (
@@ -327,8 +342,9 @@ def _other_limits(
         if written_under is None
         else ", or run again with the limits the journal was written under"
     )
+    start_over = _start_over(path, settings, source, "changed limits")
     return IngestError(
         "LIMITS_CHANGED",
         f"The journal was written under {under}, and this run's are {_readable(limits)}",
-        f"Remove {settings.journal_file} and {settings.graph_file} to start over{again}",
+        start_over + again if source == TELEGRAM_ID else start_over,
     )

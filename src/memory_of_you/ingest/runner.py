@@ -6,14 +6,10 @@ from pathlib import Path
 
 from memory_of_you.graph import EpisodeInput, Graph, GraphError, GraphHealth
 from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
-from memory_of_you.ingest.journal import (
-    IngestError,
-    Journal,
-    export_fingerprint,
-    open_journal,
-)
+from memory_of_you.ingest.journal import IngestError, Journal, open_journal
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export import Chat, Export, load_export
+from memory_of_you.ingest.sources import TELEGRAM, Conversation, Source
+from memory_of_you.telegram_export import Export
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,16 +46,19 @@ async def run_ingest(
     graph: Graph | None = None,
     dry_run: bool = False,
     retry_failed: bool = False,
+    source: Source = TELEGRAM,
 ) -> IngestReport:
-    """One run over an export: every chat parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph and picks up where the last run stopped."""
+    """One run over a folder, read by `source`: every conversation parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph and picks up where the last run stopped. The journal is the source's own."""
     if not dry_run and graph is None:
         raise ValueError("A real run needs an open graph, given to it by its caller")
-    export = load_export(export_dir)
-    planned = _plan(export, settings)
+    export = source.read(export_dir)
+    planned = _plan(export, settings, source)
     if dry_run:
         return _dry_report(export, planned)
     _check_plan(export, planned)
-    with open_journal(settings, export_fingerprint(export_dir, export)) as journal:
+    with open_journal(
+        settings, source.fingerprint(export_dir, export), source.id
+    ) as journal:
         _record(journal, export, planned)
         if retry_failed:
             journal.reset_failed()
@@ -68,17 +67,23 @@ async def run_ingest(
 
 
 def _plan(
-    export: Export, settings: IngestSettings
-) -> list[tuple[Chat, list[EpisodePlan]]]:
-    """Every chat with its planned episodes, in the export's chat order."""
-    return [
-        (chat, plan_chat(chat, export.messages(chat.id), settings))
-        for chat in export.chats
-    ]
+    export: Export, settings: IngestSettings, source: Source
+) -> list[tuple[Conversation, list[EpisodePlan]]]:
+    """Every conversation with its planned episodes, in the export's order. Telegram is asked for as before, with no source, which is Telegram's own."""
+    planned = []
+    for chat in export.chats:
+        messages = export.messages(chat.id)
+        plans = (
+            plan_chat(chat, messages, settings)
+            if source is TELEGRAM
+            else plan_chat(chat, messages, settings, source)
+        )
+        planned.append((chat, plans))
+    return planned
 
 
 def _check_plan(
-    export: Export, planned: Sequence[tuple[Chat, list[EpisodePlan]]]
+    export: Export, planned: Sequence[tuple[Conversation, list[EpisodePlan]]]
 ) -> None:
     """Refuse a plan that does not hold every message parsed from its chat, before anything is written."""
     for chat, plans in planned:
@@ -95,7 +100,7 @@ def _check_plan(
 def _record(
     journal: Journal,
     export: Export,
-    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+    planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
 ) -> None:
     """Every chat and every planned episode brought into the journal, which leaves an episode it already holds as it was."""
     for chat, plans in planned:
@@ -104,7 +109,7 @@ def _record(
 
 
 async def _write(
-    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+    planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     journal: Journal,
     graph: Graph,
     max_attempts: int,
@@ -135,14 +140,14 @@ def _episode(plan: EpisodePlan) -> EpisodeInput:
 
 
 def _dry_report(
-    export: Export, planned: Sequence[tuple[Chat, list[EpisodePlan]]]
+    export: Export, planned: Sequence[tuple[Conversation, list[EpisodePlan]]]
 ) -> IngestReport:
     """What a dry run reports: every chat with its parsed and episode counts, and nothing done or written."""
     return IngestReport(
         chats=tuple(
             ChatProgress(
                 chat.id,
-                chat.kind.value,
+                str(chat.kind),
                 len(export.messages(chat.id)),
                 len(plans),
                 0,
@@ -162,7 +167,7 @@ def _dry_report(
 
 def _real_report(
     export: Export,
-    planned: Sequence[tuple[Chat, list[EpisodePlan]]],
+    planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     journal: Journal,
     health: GraphHealth,
 ) -> IngestReport:
@@ -175,7 +180,7 @@ def _real_report(
         parsed = len(export.messages(chat.id))
         done, failed = journal.counts(chat.id)
         chats.append(
-            ChatProgress(chat.id, chat.kind.value, parsed, len(plans), done, failed)
+            ChatProgress(chat.id, str(chat.kind), parsed, len(plans), done, failed)
         )
         reconciled = reconciled and done_messages.get(chat.id, 0) == parsed
     return IngestReport(

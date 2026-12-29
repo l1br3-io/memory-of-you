@@ -1,4 +1,4 @@
-"""The command line: `moy-ingest <folder>`, with its report and its exit code. It prints ids and counts, never a name or a text."""
+"""The command line: `moy-ingest <folder> [--source <id>]`, with its report and its exit code. It prints ids and counts, never a name or a text."""
 
 import argparse
 import asyncio
@@ -12,9 +12,12 @@ from memory_of_you.errors import MoyError
 from memory_of_you.graph import open_graph
 from memory_of_you.guard import prepare_process
 from memory_of_you.ingest import (
+    KNOWN,
     IngestError,
     IngestReport,
     IngestSettings,
+    Source,
+    find_source,
     run_ingest,
 )
 from memory_of_you.ollama import check_ollama
@@ -36,13 +39,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _refuse(
             "A setting has a value it cannot take", f"Check {_refused(error)}"
         )
+    # The source is found before anything is opened, and a word this build does not
+    # know is never printed back.
+    source = find_source(arguments.source, KNOWN)
+    if source is None:
+        known = ", ".join(item.id for item in KNOWN)
+        return _refuse("Unknown source", f"The sources this build knows: {known}")
     try:
         if arguments.dry_run:
-            report = asyncio.run(run_ingest(arguments.folder, settings, dry_run=True))
+            report = asyncio.run(
+                run_ingest(arguments.folder, settings, dry_run=True, source=source)
+            )
         else:
             _pre_flight(settings)
             report = asyncio.run(
-                _real_run(arguments.folder, settings, arguments.retry_failed)
+                _real_run(arguments.folder, settings, arguments.retry_failed, source)
             )
     except (ExportError, MoyError) as error:
         return _refuse(error.message, error.hint)
@@ -87,13 +98,21 @@ def _refused(error: ValidationError) -> str:
 
 
 def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    """The command's arguments: the export folder, and whether to look without writing or to send failed episodes again."""
+    """The command's arguments: the folder and the source that reads it, and whether to look without writing or to send failed episodes again."""
     parser = argparse.ArgumentParser(
         prog="moy-ingest",
-        description="Import a Telegram Desktop export into the memory graph.",
+        description="Import an export into the memory graph, from Telegram Desktop or from another source.",
     )
     parser.add_argument(
-        "folder", type=Path, help="the export folder, the one holding result.json"
+        "folder",
+        type=Path,
+        help="the folder to import: for Telegram, the export folder holding result.json; for another source, the folder that source reads",
+    )
+    parser.add_argument(
+        "--source",
+        default="telegram",
+        metavar="ID",
+        help="the source that reads the folder, by id; telegram when left out",
     )
     parser.add_argument(
         "--dry-run",
@@ -109,12 +128,12 @@ def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 async def _real_run(
-    folder: Path, settings: IngestSettings, retry_failed: bool
+    folder: Path, settings: IngestSettings, retry_failed: bool, source: Source
 ) -> IngestReport:
     """A real run: the graph is opened for it and closed after it."""
     async with open_graph(settings) as graph:
         return await run_ingest(
-            folder, settings, graph=graph, retry_failed=retry_failed
+            folder, settings, graph=graph, retry_failed=retry_failed, source=source
         )
 
 
