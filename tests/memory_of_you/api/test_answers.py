@@ -5,11 +5,13 @@ import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 from threading import Event
 
 import pytest
 
+from memory_of_you.api import schemas as api_schemas
 from memory_of_you.ask import Answer, AskTimeout, Citation, RefusalReason
 from memory_of_you.graph import (
     CloudCompleter,
@@ -19,6 +21,7 @@ from memory_of_you.graph import (
 )
 from memory_of_you.graph import cloud as cloud_module
 from memory_of_you.graph.cloud import CloudHealth, CloudSettings
+from memory_of_you.ingest import TELEGRAM
 from tests.memory_of_you.api.conftest import (
     BODY_LIMIT,
     JSON,
@@ -35,6 +38,7 @@ from tests.memory_of_you.fakes.cloud import (
 )
 from tests.memory_of_you.fakes.cloud import MODEL as CLOUD_MODEL
 from tests.memory_of_you.fakes.graph import Completion
+from tests.memory_of_you.fakes.source import SAMPLE
 
 BODY = json.dumps(QUESTION)
 A_CITATION = Citation(
@@ -64,6 +68,8 @@ ON_THE_WIRE = {
                 "sentAt": "2024-03-05T14:02:11Z",
                 "sender": "Anna",
                 "excerpt": "Can you send me the report?",
+                "source": "telegram",
+                "sourceLabel": "Telegram",
             }
         ],
     },
@@ -144,8 +150,65 @@ def test_a_citation_without_a_chat_name_or_a_time_says_so_with_null(api):
             "sentAt": None,
             "sender": "me",
             "excerpt": "Moving in March.",
+            "source": "telegram",
+            "sourceLabel": "Telegram",
         }
     ]
+
+
+# ---- The citation's source: its id, and what a person reads for it ----
+
+
+def test_each_citation_carries_its_source_and_the_registrys_label_for_it(
+    api, monkeypatch
+):
+    monkeypatch.setattr(api_schemas, "KNOWN", (TELEGRAM, SAMPLE))
+    api.engine = ScriptedEngine(
+        Answer(
+            False,
+            "In May.",
+            (
+                replace(A_CITATION),
+                replace(
+                    A_CITATION,
+                    source="sample",
+                    chat_name="Trip plans",
+                    message_id=3,
+                    at=datetime(2024, 5, 3, 9, 0, tzinfo=UTC),
+                    sender="me",
+                    excerpt="Book the train",
+                ),
+            ),
+            None,
+        )
+    )
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    assert [
+        (c["source"], c["sourceLabel"]) for c in response.json()["answer"]["citations"]
+    ] == [("telegram", "Telegram"), ("sample", "Sample")]
+    # The rest of each citation is as it was.
+    assert [
+        (c["chatId"], c["messageId"], c["sender"], c["excerpt"])
+        for c in response.json()["answer"]["citations"]
+    ] == [
+        (123, 501, "Anna", "Can you send me the report?"),
+        (123, 3, "me", "Book the train"),
+    ]
+
+
+def test_a_source_the_registry_does_not_know_is_its_own_label(api):
+    api.engine = ScriptedEngine(
+        Answer(False, "Rent was paid.", (replace(A_CITATION, source="files"),), None)
+    )
+
+    with api.serving() as client:
+        response = client.post("/api/answers", json=QUESTION)
+
+    (citation,) = response.json()["answer"]["citations"]
+    assert (citation["source"], citation["sourceLabel"]) == ("files", "files")
 
 
 @pytest.mark.parametrize("reason", list(RefusalReason))

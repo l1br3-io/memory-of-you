@@ -318,6 +318,8 @@ def test_an_answer_comes_back_with_its_citations(tmp_path):
         sent_at=None,
         sender="Alice",
         excerpt="First day",
+        source="telegram",
+        source_label="Telegram",
     )
     standing = Standing(
         httpx.Response(

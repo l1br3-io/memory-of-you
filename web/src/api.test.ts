@@ -33,6 +33,8 @@ const answeredBody = {
         sentAt: '2024-03-05T14:02:11Z',
         sender: 'Anna',
         excerpt: 'Can you send me the report?',
+        source: 'telegram',
+        sourceLabel: 'Telegram',
       },
     ],
   },
@@ -51,6 +53,8 @@ const answered = {
         sentAt: '2024-03-05T14:02:11Z',
         sender: 'Anna',
         excerpt: 'Can you send me the report?',
+        source: 'telegram',
+        sourceLabel: 'Telegram',
       },
     ],
   },
@@ -99,6 +103,39 @@ describe('postQuestion', () => {
     )
 
     await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  // The citation's source: its id and what a person reads for it. A citation
+  // without both, as a shape the page does not know, makes the reply unreadable.
+  test.each([
+    ['without a source', { ...answeredBody.answer.citations[0], source: undefined }],
+    ['whose source is not text', { ...answeredBody.answer.citations[0], source: 7 }],
+    ['without a source label', { ...answeredBody.answer.citations[0], sourceLabel: undefined }],
+    ['whose source label is not text', { ...answeredBody.answer.citations[0], sourceLabel: null }],
+  ])('an answered reply with a citation %s comes back as an unreadable reply', async (_case, citation) => {
+    fetchMock.mockResolvedValue(jsonResponse({ ...answeredBody, answer: { text: 'A text.', citations: [citation] } }))
+
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  test('a citation of another source comes back with its source and its label, as they were sent', async () => {
+    const citation = {
+      chatId: 7,
+      chatName: 'Trip plans',
+      messageId: 3,
+      sentAt: '2024-05-03T09:00:00Z',
+      sender: 'me',
+      excerpt: 'Book the train',
+      source: 'sample',
+      sourceLabel: 'Sample',
+    }
+    fetchMock.mockResolvedValue(jsonResponse({ ...answeredBody, answer: { text: 'Book it.', citations: [citation] } }))
+
+    await expect(postQuestion(QUESTION, false)).resolves.toEqual({
+      kind: 'answered',
+      model: LOCAL,
+      answer: { text: 'Book it.', citations: [citation] },
+    })
   })
 
   test('a refusal with a reason the page does not know comes back as an unreadable reply', async () => {

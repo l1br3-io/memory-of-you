@@ -5,6 +5,8 @@ import type { AnswerBody, Citation, ModelInfo } from '../types'
 // does. The page cuts the same way, so an excerpt rich in emoji is not cut
 // twice as short, and no pair of surrogates is split.
 const EXCERPT_LIMIT = 200
+// Telegram's entries are as they always were; another source's name their source.
+const TELEGRAM = 'telegram'
 const DATE_FORMAT: Intl.DateTimeFormatOptions = { day: 'numeric', month: 'long', year: 'numeric' }
 
 interface AnswerViewProps {
@@ -45,7 +47,9 @@ function answeredBy(model: ModelInfo, host: string | null): string {
 function Source({ citation }: { citation: Citation }) {
   const chat = citation.chatName || `chat ${citation.chatId}`
   const sender = citation.sender === 'me' ? 'you' : citation.sender
-  const meta = [chat, sender, date(citation.sentAt)].filter(isText).join(' · ')
+  // The label is text the server sent; it is rendered as text, as every field is.
+  const label = citation.source === TELEGRAM ? undefined : citation.sourceLabel
+  const meta = [label, chat, sender, date(citation.sentAt)].filter(isText).join(' · ')
 
   return (
     <li className="source">

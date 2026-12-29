@@ -19,6 +19,8 @@ def citation(
     excerpt: str = "First day",
     chat_id: int = 987654,
     message_id: int = 123456,
+    source: str = "telegram",
+    source_label: str = "Telegram",
 ) -> wire.Citation:
     return wire.Citation(
         chat_id=chat_id,
@@ -27,6 +29,8 @@ def citation(
         sent_at=sent_at,
         sender=sender,
         excerpt=excerpt,
+        source=source,
+        source_label=source_label,
     )
 
 

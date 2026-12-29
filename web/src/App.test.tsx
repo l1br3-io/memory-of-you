@@ -45,6 +45,8 @@ const THREE_SOURCES = {
         sentAt: '2024-03-05T06:02:11Z',
         sender: 'me',
         excerpt: 'Is the flat sorted?',
+        source: 'telegram',
+        sourceLabel: 'Telegram',
       },
       {
         chatId: 1,
@@ -53,8 +55,19 @@ const THREE_SOURCES = {
         sentAt: '2024-03-06T06:15:00Z',
         sender: 'Anna',
         excerpt: 'Yes, I sign the lease today.',
+        source: 'telegram',
+        sourceLabel: 'Telegram',
       },
-      { chatId: 2, chatName: null, messageId: 77, sentAt: null, sender: 'Anna', excerpt: 'Lisbon it is.' },
+      {
+        chatId: 2,
+        chatName: null,
+        messageId: 77,
+        sentAt: null,
+        sender: 'Anna',
+        excerpt: 'Lisbon it is.',
+        source: 'telegram',
+        sourceLabel: 'Telegram',
+      },
     ],
   },
 }
@@ -376,6 +389,36 @@ describe('the reply', () => {
     await expectFocusOnResult()
     expect(resultRegion()).toHaveAttribute('aria-busy', 'false')
     expect(screen.getByRole('textbox', { name: LABEL })).toBeEnabled()
+  })
+
+  test('an answer resting on a line of another source names its source first, and a Telegram line as before', async () => {
+    const sample = {
+      chatId: 7,
+      chatName: 'Trip plans',
+      messageId: 3,
+      sentAt: '2024-05-03T09:00:00Z',
+      sender: 'me',
+      excerpt: 'Book the train',
+      source: 'sample',
+      sourceLabel: 'Sample',
+    }
+    stubFetch(
+      apiFor(() =>
+        jsonResponse({
+          ...THREE_SOURCES,
+          answer: { ...THREE_SOURCES.answer, citations: [sample, THREE_SOURCES.answer.citations[0]] },
+        }),
+      ),
+    )
+    render(<App />)
+    ask()
+
+    const sources = await screen.findByRole('list', { name: 'Sources' })
+    const entries = within(sources).getAllByRole('listitem')
+    expect(entries.map((entry) => within(entry).getByText(/ · /).textContent)).toEqual([
+      'Sample · Trip plans · you · 3 May 2024',
+      'Anna · you · 5 March 2024',
+    ])
   })
 
   test.each(REFUSALS)("a refusal for %s shows the server's text, with focus on it", async (reason, text) => {

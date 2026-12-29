@@ -6,6 +6,8 @@ export type RefusalReason = 'NOT_IN_HISTORY' | 'NOTHING_RETRIEVED' | 'INVALID_MO
 
 // One message an answer rests on. `chatName` and `sentAt` are null when the
 // message has neither. The text fields hold what other people wrote.
+// `source` is the id of the source the message came from, and `sourceLabel`
+// what a person reads for it; the page keeps no table of its own.
 export interface Citation {
   chatId: number
   chatName: string | null
@@ -13,6 +15,8 @@ export interface Citation {
   sentAt: string | null
   sender: string
   excerpt: string
+  source: string
+  sourceLabel: string
 }
 
 export interface AnswerBody {

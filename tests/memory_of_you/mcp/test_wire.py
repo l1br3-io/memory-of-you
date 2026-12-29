@@ -2,6 +2,7 @@
 
 import ast
 import inspect
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -28,6 +29,8 @@ def api_answered() -> api.Answered:
                     sent_at=AT,
                     sender="Alice",
                     excerpt="First line\nsecond line",
+                    source="telegram",
+                    source_label="Telegram",
                 ),
                 api.Citation(
                     chat_id=2,
@@ -36,6 +39,8 @@ def api_answered() -> api.Answered:
                     sent_at=None,
                     sender="me",
                     excerpt="A message without a time",
+                    source="telegram",
+                    source_label="Telegram",
                 ),
             ],
         ),
@@ -61,7 +66,16 @@ def api_envelope() -> api.ErrorEnvelope:
 
 def citations(shown) -> list[tuple]:
     return [
-        (c.chat_id, c.chat_name, c.message_id, c.sent_at, c.sender, c.excerpt)
+        (
+            c.chat_id,
+            c.chat_name,
+            c.message_id,
+            c.sent_at,
+            c.sender,
+            c.excerpt,
+            c.source,
+            c.source_label,
+        )
         for c in shown
     ]
 
@@ -76,6 +90,24 @@ def test_an_answer_crosses_both_ways():
     assert read.answer.text == sent.answer.text
     assert citations(read.answer.citations) == citations(sent.answer.citations)
     assert back == sent
+
+
+@pytest.mark.parametrize("field", ["source", "sourceLabel"])
+@pytest.mark.parametrize(
+    "as_sent", ["left out", "null", "a number"], ids=["left-out", "null", "a-number"]
+)
+def test_a_citation_without_its_source_or_its_label_is_refused_by_the_reader(
+    field, as_sent
+):
+    sent = json.loads(api_answered().model_dump_json())
+    citation = sent["answer"]["citations"][0]
+    if as_sent == "left out":
+        del citation[field]
+    else:
+        citation[field] = None if as_sent == "null" else 7
+
+    with pytest.raises(ValidationError, match=field):
+        wire.parse_body(sent)
 
 
 @pytest.mark.parametrize("reason", list(RefusalReason))

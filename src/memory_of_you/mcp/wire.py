@@ -33,6 +33,8 @@ class Citation(Wire):
     sent_at: datetime | None  # None for a message without a time
     sender: str
     excerpt: str
+    source: str  # the id of the source the message came from
+    source_label: str  # what a person reads for it, as the server sends it
 
 
 class AnswerBody(Wire):

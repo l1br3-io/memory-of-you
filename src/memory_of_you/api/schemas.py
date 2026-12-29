@@ -9,6 +9,7 @@ from pydantic.alias_generators import to_camel
 from memory_of_you.ask import Answer, RefusalReason
 from memory_of_you.graph import GraphHealth
 from memory_of_you.graph.cloud import CloudHealth
+from memory_of_you.ingest import KNOWN, label_of
 from memory_of_you.ollama import OllamaStatus
 
 
@@ -77,6 +78,8 @@ class Citation(Wire):
     sent_at: datetime | None  # None for a message without a time
     sender: str
     excerpt: str
+    source: str  # the id of the source the message came from
+    source_label: str  # what a person reads for it: the registry's, else the id itself
 
 
 class AnswerBody(Wire):
@@ -125,6 +128,8 @@ def answered(result: Answer, model: ModelInfo) -> Answered:
                     sent_at=shown.at,
                     sender=shown.sender,
                     excerpt=shown.excerpt,
+                    source=shown.source,
+                    source_label=label_of(shown.source, KNOWN),
                 )
                 for shown in result.citations
             ],

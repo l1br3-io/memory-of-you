@@ -96,11 +96,12 @@ function unauthorized(body: unknown): Failure | null {
 
 function citation(value: unknown): Citation | null {
   if (!isRecord(value)) return null
-  const { chatId, chatName, messageId, sentAt, sender, excerpt } = value
+  const { chatId, chatName, messageId, sentAt, sender, excerpt, source, sourceLabel } = value
   if (!isId(chatId) || !isId(messageId)) return null
   if (!isTextOrNull(chatName) || !isTextOrNull(sentAt)) return null
   if (!isText(sender) || !isText(excerpt)) return null
-  return { chatId, chatName, messageId, sentAt, sender, excerpt }
+  if (!isText(source) || !isText(sourceLabel)) return null
+  return { chatId, chatName, messageId, sentAt, sender, excerpt, source, sourceLabel }
 }
 
 function modelInfo(value: unknown): ModelInfo | null {

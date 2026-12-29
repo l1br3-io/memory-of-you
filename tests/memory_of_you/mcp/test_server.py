@@ -144,6 +144,8 @@ def cited(excerpt: str = EXCERPT) -> wire.Citation:
         sent_at=datetime(2025, 3, 2, 14, 5, tzinfo=UTC),
         sender="Alice",
         excerpt=excerpt,
+        source="telegram",
+        source_label="Telegram",
     )
 
 

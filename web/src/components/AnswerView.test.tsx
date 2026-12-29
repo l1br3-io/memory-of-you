@@ -19,6 +19,8 @@ function citation(overrides: Partial<Citation> = {}): Citation {
     sentAt: '2019-04-12T06:00:00Z',
     sender: 'me',
     excerpt: 'I signed the lease today.',
+    source: 'telegram',
+    sourceLabel: 'Telegram',
     ...overrides,
   }
 }
@@ -112,6 +114,53 @@ test('Sources lists one entry per citation, in the order the server sent them', 
   expect(within(entries[1]).getByText('So when do you go?')).toBeInTheDocument()
   expect(within(entries[2]).getByText('Work chat · you · 20 April 2019')).toBeInTheDocument()
   expect(within(entries[2]).getByText('Handing in my notice.')).toBeInTheDocument()
+})
+
+// An entry of another source begins with its label: the text the server sends
+// for it. A Telegram entry names no source, as it always has.
+test('an entry of another source begins with its label, then the name, the sender and the date', () => {
+  render(
+    <AnswerView
+      model={LOCAL}
+      host={null}
+      answer={answer('In May.', [
+        citation({
+          source: 'sample',
+          sourceLabel: 'Sample',
+          chatName: 'Trip plans',
+          messageId: 3,
+          sentAt: '2024-05-03T09:00:00Z',
+          excerpt: 'Book the train',
+        }),
+        citation({ source: 'sample', sourceLabel: 'Sample', chatName: 'Notes', sentAt: null }),
+      ])}
+    />,
+  )
+
+  const entries = within(screen.getByRole('list', { name: 'Sources' })).getAllByRole('listitem')
+  expect(within(entries[0]).getByText('Sample · Trip plans · you · 3 May 2024')).toBeInTheDocument()
+  expect(within(entries[0]).getByText('Book the train')).toBeInTheDocument()
+  expect(within(entries[1]).getByText('Sample · Notes · you')).toBeInTheDocument()
+})
+
+test('an entry of Telegram is as it was, naming no source', () => {
+  render(<AnswerView model={LOCAL} host={null} answer={answer('In 2019.', [citation()])} />)
+
+  expect(screen.getByText('Anna · you · 12 April 2019')).toBeInTheDocument()
+  expect(screen.queryByText(/Telegram/)).toBeNull()
+})
+
+test('a source label holding HTML is shown as its text and makes no element', () => {
+  render(
+    <AnswerView
+      model={LOCAL}
+      host={null}
+      answer={answer('In May.', [citation({ source: 'sample', sourceLabel: '<img src=x onerror=alert(1)>', sentAt: null })])}
+    />,
+  )
+
+  expect(screen.getByText('<img src=x onerror=alert(1)> · Anna · you')).toBeVisible()
+  expect(document.querySelector('img')).toBeNull()
 })
 
 test("the owner's own messages are shown as you, and another sender by name", () => {
