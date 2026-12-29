@@ -6,9 +6,15 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export.model import Chat, Message
+from memory_of_you.telegram_export.model import Message
+
+if TYPE_CHECKING:
+    # `sources` reads this module's constants, so nothing of it is imported here
+    # while the program runs.
+    from memory_of_you.ingest.sources import Conversation, Source
 
 TELEGRAM_ID = "telegram"
 # The title a header begins with; the prefix is the title after "# ", and a space.
@@ -18,13 +24,23 @@ UNNAMED = "(unnamed)"
 OWN_LABEL = "me"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 MALFORMED_BODY = "Malformed episode body"
+KIND = re.compile(r"[a-z_]+")
+_ID = re.compile(r"-?[0-9]+")
 
 # Chosen once, on 2026-12-20: every episode's uuid hangs on it.
 EPISODE_NAMESPACE = uuid.UUID("2861780e-936f-4bc1-a854-fdbd134f0786")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
+_STAMP = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"
+# A Telegram line's start, and the start of a line that carries its source. The
+# marker's id is `sources.SOURCE_ID`'s rule, written here since this module
+# cannot read that one.
 _LINE_START = re.compile(
-    r"\[c=(-?[0-9]+) m=(-?[0-9]+)(?: t=([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z))? from="
+    rf"\[c=(-?[0-9]+) m=(-?[0-9]+)(?: t=(?P<time>{_STAMP}))? from="
+)
+_MARKED_LINE_START = re.compile(
+    rf"\[c=(-?[0-9]+) m=(-?[0-9]+) s=(?P<source>[a-z][a-z0-9_]{{0,15}})"
+    rf"(?: t=(?P<time>{_STAMP}))? from="
 )
 
 
@@ -33,6 +49,8 @@ class EpisodeHeader:
     chat_id: int
     chat_name: str | None
     kind: str
+    source: str = TELEGRAM_ID
+    title: str = TELEGRAM_TITLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +71,7 @@ class ParsedEpisode:
 @dataclass(frozen=True, slots=True)
 class EpisodePlan:
     uuid: str  # uuid5 of the name
-    name: str  # telegram:<chat_id>#<start>:<first>-<last>
+    name: str  # <source id>:<chat_id>#<start>:<first>-<last>
     chat_id: int
     start_ordinal: int  # position of the first message in the chat's sorted stream
     first_id: int
@@ -62,36 +80,68 @@ class EpisodePlan:
     body: str
     body_hash: str  # sha256 of the body
     reference_time: datetime  # timezone-aware UTC
-    source_description: str  # "Telegram chat <chat_id>"
+    source_description: str  # "<title> <chat_id>"
+    source: str = TELEGRAM_ID
 
 
 def render_body(header: EpisodeHeader, messages: Sequence[Message]) -> str:
     """One header line, then one line per message, in the form `parse_body` reads back."""
-    return "\n".join([_header(header), *(_line(message) for message in messages)])
+    return "\n".join(
+        [_header(header), *(_line(message, header.source) for message in messages)]
+    )
 
 
 def parse_body(body: str) -> ParsedEpisode:
-    """What `render_body` wrote, exactly; a body of any other shape raises `ValueError`."""
+    """What `render_body` wrote, exactly; a body of any other shape raises `ValueError`.
+
+    The source is read from the lines and no list is consulted: no line marked is
+    Telegram's, every line marked alike is that source's.
+    """
     header_line, *message_lines = body.split("\n")
     if not message_lines:
         raise ValueError(MALFORMED_BODY)
+    starts = [_start(line) for line in message_lines]
+    named = {source for source, _ in starts}
+    if named == {None}:
+        header = _parsed_header(header_line)
+    elif len(named) == 1:
+        header = _parsed_titled_header(header_line, named.pop())
+    else:
+        raise ValueError(MALFORMED_BODY)
     return ParsedEpisode(
-        _parsed_header(header_line), tuple(map(_parsed_line, message_lines))
+        header,
+        tuple(
+            _parsed_line(line, match)
+            for line, (_, match) in zip(message_lines, starts, strict=True)
+        ),
     )
 
 
 def plan_chat(
-    chat: Chat, messages: Sequence[Message], settings: IngestSettings
+    chat: "Conversation",
+    messages: Sequence[Message],
+    settings: IngestSettings,
+    source: "Source | None" = None,
 ) -> list[EpisodePlan]:
-    """A chat's messages, in order, cut into episodes inside the limits; each message whole, in exactly one episode."""
-    header = EpisodeHeader(chat.id, chat.name, chat.kind.value)
+    """A conversation's messages, in order, cut into episodes inside the limits; each message whole, in exactly one episode. `source` is `None` for Telegram."""
+    kind = str(chat.kind)
+    # Only a source's own code can give another kind, so it is refused as it is planned.
+    if KIND.fullmatch(kind) is None:
+        raise ValueError("A conversation's kind is one lowercase word")
+    header = EpisodeHeader(
+        chat.id,
+        chat.name,
+        kind,
+        TELEGRAM_ID if source is None else source.id,
+        TELEGRAM_TITLE if source is None else source.title,
+    )
     header_line = _header(header)
     plans: list[EpisodePlan] = []
     episode: list[Message] = []
     length = len(header_line)
     planned = 0
     for message in messages:
-        line = _line(message)
+        line = _line(message, header.source)
         if episode and _closes(episode, length, line, message, settings):
             plans.append(_plan(header, episode, planned))
             planned += len(episode)
@@ -126,9 +176,7 @@ def _plan(
     header: EpisodeHeader, messages: list[Message], start_ordinal: int
 ) -> EpisodePlan:
     body = render_body(header, messages)
-    name = (
-        f"telegram:{header.chat_id}#{start_ordinal}:{messages[0].id}-{messages[-1].id}"
-    )
+    name = f"{header.source}:{header.chat_id}#{start_ordinal}:{messages[0].id}-{messages[-1].id}"
     return EpisodePlan(
         uuid=str(uuid.uuid5(EPISODE_NAMESPACE, name)),
         name=name,
@@ -140,7 +188,8 @@ def _plan(
         body=body,
         body_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
         reference_time=_reference_time(messages),
-        source_description=f"Telegram chat {header.chat_id}",
+        source_description=f"{header.title} {header.chat_id}",
+        source=header.source,
     )
 
 
@@ -159,16 +208,17 @@ def _one_line(text: str) -> str:
 
 def _header(header: EpisodeHeader) -> str:
     name = UNNAMED if header.chat_name is None else header.chat_name
-    return f"{HEADER_PREFIX}{header.chat_id}: {_one_line(name)} ({header.kind})"
+    return f"# {header.title} {header.chat_id}: {_one_line(name)} ({header.kind})"
 
 
-def _line(message: Message) -> str:
+def _line(message: Message, source: str) -> str:
     time = (
         ""
         if message.at is None
         else f" t={message.at.astimezone(UTC).strftime(TIME_FORMAT)}"
     )
-    return f"[c={message.chat_id} m={message.id}{time} from={_escape(_label(message))}] {_one_line(message.text)}"
+    marked = "" if source == TELEGRAM_ID else f" s={source}"
+    return f"[c={message.chat_id} m={message.id}{marked}{time} from={_escape(_label(message))}] {_one_line(message.text)}"
 
 
 def _label(message: Message) -> str:
@@ -205,14 +255,47 @@ def _parsed_header(line: str) -> EpisodeHeader:
     )
 
 
-def _parsed_line(line: str) -> CitedLine:
-    match = _LINE_START.match(line)
-    if match is None:
+def _parsed_titled_header(line: str, source: str) -> EpisodeHeader:
+    """`# <title> <id>: <name or (unnamed)> (<kind>)`: the id is the integer just before the first `": "`, the title what precedes the id's last space."""
+    if not line.startswith("# ") or not line.endswith(")"):
         raise ValueError(MALFORMED_BODY)
+    rest = line[2:-1]
+    # The kind is the last word in brackets, so a name may hold brackets of its own.
+    kind_at = rest.rfind("(")
+    if kind_at in (-1, len(rest) - 1):
+        raise ValueError(MALFORMED_BODY)
+    id_and_name = rest[:kind_at].split(": ", 1)
+    if len(id_and_name) != 2 or not id_and_name[1].endswith(" "):
+        raise ValueError(MALFORMED_BODY)
+    title_at = id_and_name[0].rfind(" ")
+    if title_at == -1 or not _ID.fullmatch(id_and_name[0][title_at + 1 :]):
+        raise ValueError(MALFORMED_BODY)
+    name = id_and_name[1][:-1]
+    return EpisodeHeader(
+        int(id_and_name[0][title_at + 1 :]),
+        None if name == UNNAMED else name,
+        rest[kind_at + 1 :],
+        source,
+        id_and_name[0][:title_at],
+    )
+
+
+def _start(line: str) -> tuple[str | None, re.Match[str]]:
+    """The source a line's start names, `None` for a line without the marker, and the match its label and text are read after; a start of any other shape is malformed."""
+    marked = _MARKED_LINE_START.match(line)
+    if marked is not None:
+        return marked["source"], marked
+    plain = _LINE_START.match(line)
+    if plain is not None:
+        return None, plain
+    raise ValueError(MALFORMED_BODY)
+
+
+def _parsed_line(line: str, match: re.Match[str]) -> CitedLine:
     sender, end = _parsed_label(line, match.end())
     if end < len(line) and line[end] != " ":
         raise ValueError(MALFORMED_BODY)
-    at = None if match[3] is None else _parsed_stamp(match[3])
+    at = None if match["time"] is None else _parsed_stamp(match["time"])
     return CitedLine(int(match[1]), int(match[2]), at, sender, line[end + 1 :])
 
 
