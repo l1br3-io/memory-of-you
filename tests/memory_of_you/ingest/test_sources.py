@@ -1,7 +1,9 @@
-"""Tests for memory_of_you.ingest.sources: the source, the id rule, the registry, the journal file of each source, and the synthetic source the tests stand on (SPEC-sources.md, Behaviour 1, 2 and 7)."""
+"""Tests for memory_of_you.ingest.sources: the source, the id rule, the registry, the journal file of each source and the journal pinned to one source, and the synthetic source the tests stand on (SPEC-sources.md, Behaviour 1, 2, 7 to 9)."""
 
 import os
+import sqlite3
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -12,25 +14,46 @@ from memory_of_you.ingest import (
     TELEGRAM_ID,
     TELEGRAM_TITLE,
     Conversation,
+    EpisodePlan,
+    IngestError,
     IngestSettings,
     Source,
     find_source,
     journal_file_for,
     label_of,
+    open_journal,
 )
 from memory_of_you.ingest.episodes import HEADER_PREFIX
-from memory_of_you.ingest.journal import export_fingerprint
+from memory_of_you.ingest.journal import (
+    FINGERPRINT_KEY,
+    LIMITS_KEY,
+    SCHEMA,
+    SCHEMA_VERSION,
+    SOURCE_KEY,
+    export_fingerprint,
+)
 from memory_of_you.ingest.sources import SOURCE_ID
 from memory_of_you.telegram_export import Chat, ChatKind, load_export
 from tests.memory_of_you.fakes.source import (
     SAMPLE,
     SAMPLE_FILE,
+    Thread,
     read_sample,
     sample_fingerprint,
     write_sample,
 )
 
 WORK = Chat(123, "Work group", ChatKind.PRIVATE_SUPERGROUP)
+TRIP = Thread(7, "Trip plans")
+TELEGRAMS = "48213:1709628000000000000:2:40"
+THE_SAMPLES = "516:1700000000000000000:1:1"
+LIMITS = "20:4000:24"
+OLD_EPISODE = (
+    "INSERT INTO episodes (uuid, chat_id, name, start_ordinal, first_id, last_id,"
+    " message_count, body_hash, status, updated_at)"
+    " VALUES ('uuid-1', 123, 'telegram:123#0:1-1', 0, 1, 1, 1, 'hash', 'done',"
+    " '2026-12-20T00:00:00+00:00')"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -46,6 +69,84 @@ def source(
 ) -> Source:
     """A source of the given id, label and title, reading nothing."""
     return Source(source_id, label, title, read_sample, sample_fingerprint)
+
+
+def settings_in(data_dir, **overrides) -> IngestSettings:
+    return IngestSettings(data_dir=data_dir, **overrides)
+
+
+def old_journal(journal_file, episode: bool = True) -> None:
+    """A journal as the old build would leave it, by raw SQL: the tables, the fingerprint, the version and the limits, an episode as asked, and no `source` row."""
+    connection = sqlite3.connect(journal_file)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.executescript(SCHEMA)
+    connection.executemany(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        [
+            (FINGERPRINT_KEY, TELEGRAMS),
+            ("schema_version", SCHEMA_VERSION),
+            (LIMITS_KEY, LIMITS),
+        ],
+    )
+    if episode:
+        connection.execute(OLD_EPISODE)
+    connection.commit()
+    connection.close()
+
+
+def meta(journal_file) -> dict[str, str]:
+    reader = sqlite3.connect(journal_file)
+    try:
+        return dict(reader.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        reader.close()
+
+
+def episodes(journal_file) -> list[tuple]:
+    reader = sqlite3.connect(journal_file)
+    try:
+        return reader.execute("SELECT * FROM episodes ORDER BY uuid").fetchall()
+    finally:
+        reader.close()
+
+
+def one_file(tmp_path) -> tuple[IngestSettings, Path]:
+    """Settings with the journal configured to one file, so every source is offered the same journal."""
+    journal_file = tmp_path / "mine.db"
+    return settings_in(tmp_path, journal_path=journal_file), journal_file
+
+
+def made_by(source_id: str, settings: IngestSettings) -> None:
+    """Let `source_id` make the journal at the configured file, holding one chat and one episode, and close it."""
+    sample = source_id != TELEGRAM_ID
+    with open_journal(
+        settings, THE_SAMPLES if sample else TELEGRAMS, source_id
+    ) as journal:
+        journal.record_chat(TRIP if sample else WORK, 1, 1)
+        journal.record_episodes(
+            [
+                plan(
+                    "sample:7#0:1-1" if sample else "telegram:123#0:1-1",
+                    7 if sample else 123,
+                )
+            ]
+        )
+
+
+def plan(name: str, chat_id: int) -> EpisodePlan:
+    return EpisodePlan(
+        uuid=f"uuid-{name}",
+        name=name,
+        chat_id=chat_id,
+        start_ordinal=0,
+        first_id=1,
+        last_id=1,
+        message_count=1,
+        body="body",
+        body_hash="hash",
+        reference_time=datetime(2024, 3, 5, tzinfo=UTC),
+        source_description="description",
+    )
 
 
 # ---- The id rule (abuse, first): what cannot be a source ----
@@ -220,3 +321,157 @@ def test_the_samples_fingerprint_is_its_files_size_time_and_two_counts(tmp_path)
     assert (
         sample_fingerprint(tmp_path, export) == f"{stat.st_size}:{stat.st_mtime_ns}:1:1"
     )
+
+
+# ---- The journal of a source (Behaviour 7 to 9) ----
+#
+# Two sources meet on one journal only when the journal setting names a file, so
+# each test here configures one.
+
+
+def test_premise_an_old_journal_holding_telegrams_episodes_is_telegrams(tmp_path):
+    settings, journal_file = one_file(tmp_path)
+    old_journal(journal_file)
+    before = journal_file.read_bytes()
+    rows = episodes(journal_file)
+
+    # The synthetic source is refused on it, and the file is as it was.
+    with pytest.raises(IngestError) as raised:
+        open_journal(settings, TELEGRAMS, SAMPLE.id)
+
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert journal_file.read_bytes() == before
+    # A Telegram run adopts it: the row is written and no episode row moves.
+    with open_journal(settings, TELEGRAMS):
+        pass
+
+    assert meta(journal_file)[SOURCE_KEY] == "telegram"
+    assert episodes(journal_file) == rows
+
+
+@pytest.mark.parametrize(
+    "source_id", [TELEGRAM_ID, SAMPLE.id], ids=["telegram", "the-sample"]
+)
+def test_an_old_journal_with_no_episode_takes_this_runs_source(tmp_path, source_id):
+    settings, journal_file = one_file(tmp_path)
+    old_journal(journal_file, episode=False)
+
+    # The fingerprint row is the old export's and stays, so the run shows that fingerprint.
+    with open_journal(settings, TELEGRAMS, source_id):
+        pass
+
+    assert meta(journal_file)[SOURCE_KEY] == source_id
+
+
+def test_an_adopted_journal_keeps_the_fingerprint_it_was_written_with(tmp_path):
+    settings, journal_file = one_file(tmp_path)
+    old_journal(journal_file, episode=False)
+
+    with pytest.raises(IngestError) as raised:
+        open_journal(settings, THE_SAMPLES, SAMPLE.id)
+
+    assert raised.value.code == "EXPORT_CHANGED"
+
+
+def test_a_new_journal_writes_its_source_as_it_writes_the_fingerprint(tmp_path):
+    with open_journal(settings_in(tmp_path), TELEGRAMS, TELEGRAM_ID):
+        pass
+
+    written = meta(tmp_path / "ingest.db")
+    assert written == {
+        SOURCE_KEY: "telegram",
+        FINGERPRINT_KEY: TELEGRAMS,
+        "schema_version": "1",
+        LIMITS_KEY: LIMITS,
+    }
+
+
+def test_a_source_s_journal_is_made_at_the_file_of_that_source(tmp_path):
+    with open_journal(settings_in(tmp_path), THE_SAMPLES, SAMPLE.id) as journal:
+        journal.record_chat(TRIP, 1, 1)
+
+    assert not (tmp_path / "ingest.db").exists()
+    assert meta(tmp_path / "ingest-sample.db")[SOURCE_KEY] == "sample"
+    # Telegram's own file is still `ingest.db`.
+    with open_journal(settings_in(tmp_path), TELEGRAMS):
+        pass
+
+    assert meta(tmp_path / "ingest.db")[SOURCE_KEY] == "telegram"
+
+
+@pytest.mark.parametrize(
+    "made,opened,fingerprint",
+    [
+        (SAMPLE.id, TELEGRAM_ID, TELEGRAMS),
+        (TELEGRAM_ID, SAMPLE.id, THE_SAMPLES),
+    ],
+    ids=["the-samples-given-to-telegram", "telegrams-given-to-the-sample"],
+)
+def test_a_journal_of_another_source_is_refused_and_left_as_it_was(
+    tmp_path, made, opened, fingerprint
+):
+    settings, journal_file = one_file(tmp_path)
+    made_by(made, settings)
+    before = journal_file.read_bytes()
+    rows = episodes(journal_file)
+
+    with pytest.raises(IngestError) as raised:
+        open_journal(settings, fingerprint, opened)
+
+    assert raised.value.code == "SOURCE_CHANGED"
+    assert raised.value.message == "The journal belongs to another source"
+    assert (
+        raised.value.hint == f"Point the journal setting at a file for {opened} alone"
+    )
+    assert "graph" not in raised.value.hint
+    assert journal_file.read_bytes() == before
+    assert episodes(journal_file) == rows
+
+
+def test_a_journal_of_the_same_source_and_another_export_is_still_export_changed(
+    tmp_path,
+):
+    settings, _ = one_file(tmp_path)
+    made_by(SAMPLE.id, settings)
+
+    with pytest.raises(IngestError) as raised:
+        open_journal(settings, "another:1:1:1", SAMPLE.id)
+
+    assert raised.value.code == "EXPORT_CHANGED"
+
+
+def test_record_chat_takes_a_conversation_and_reads_str_of_its_kind(tmp_path):
+    with open_journal(settings_in(tmp_path), TELEGRAMS) as journal:
+        journal.record_chat(WORK, 10, 2)
+        journal.record_chat(TRIP, 3, 1)
+
+    reader = sqlite3.connect(tmp_path / "ingest.db")
+    try:
+        found = reader.execute(
+            "SELECT chat_id, kind, parsed_messages, episodes FROM chats ORDER BY chat_id"
+        ).fetchall()
+    finally:
+        reader.close()
+
+    assert found == [(7, "thread", 3, 1), (123, "private_supergroup", 10, 2)]
+
+
+def test_the_tables_are_as_they_were_and_chats_is_keyed_by_chat_id_alone(tmp_path):
+    journal_file = tmp_path / "ingest.db"
+    with open_journal(settings_in(tmp_path), TELEGRAMS):
+        pass
+
+    reader = sqlite3.connect(journal_file)
+    try:
+        keys = reader.execute(
+            "SELECT name, pk FROM pragma_table_info('chats') WHERE pk != 0"
+        ).fetchall()
+        version = reader.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+    finally:
+        reader.close()
+
+    assert SCHEMA_VERSION == "1"
+    assert keys == [("chat_id", 1)]
+    assert version == ("1",)

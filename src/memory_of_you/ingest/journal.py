@@ -6,13 +6,18 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Self
+from typing import TYPE_CHECKING, Self
 
 from memory_of_you.errors import MoyError
-from memory_of_you.ingest.episodes import EpisodePlan
+from memory_of_you.ingest.episodes import TELEGRAM_ID, EpisodePlan
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export.model import Chat, Export
+from memory_of_you.telegram_export.model import Export
 from memory_of_you.telegram_export.parser import RESULT_FILE
+
+if TYPE_CHECKING:
+    # `sources` reads `export_fingerprint` from this module as it is imported, so
+    # nothing of it is imported here while the program runs.
+    from memory_of_you.ingest.sources import Conversation
 
 SCHEMA_VERSION = "1"
 # One run uses the journal at a time. A second one holding it is refused, not waited for.
@@ -21,6 +26,9 @@ FINGERPRINT_KEY = "export_fingerprint"
 # The episode limits of the run that made the journal, "<messages>:<characters>:<hours>".
 # A journal written under other limits holds another plan, so such a run is refused.
 LIMITS_KEY = "episode_limits"
+# The source whose episodes the journal holds. One graph holds every source, so the
+# journal alone keeps them apart.
+SOURCE_KEY = "source"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -51,7 +59,7 @@ CREATE TABLE IF NOT EXISTS episodes (
 
 
 class IngestError(MoyError):
-    """An error of an ingest run: `EXPORT_CHANGED`, `LIMITS_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
+    """An error of an ingest run: `EXPORT_CHANGED`, `SOURCE_CHANGED`, `LIMITS_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
 
 
 def export_fingerprint(export_dir: Path, export: Export) -> str:
@@ -67,15 +75,17 @@ class Journal:
         self._connection = connection
         self._path = path
 
-    def record_chat(self, chat: Chat, parsed_messages: int, episodes: int) -> None:
-        """A chat's kind and its two counts, brought up to date; its name is never written."""
+    def record_chat(
+        self, chat: "Conversation", parsed_messages: int, episodes: int
+    ) -> None:
+        """A conversation's kind and its two counts, brought up to date; its name is never written."""
         with self._writing():
             self._connection.execute(
                 "INSERT INTO chats (chat_id, kind, parsed_messages, episodes)"
                 " VALUES (?, ?, ?, ?) ON CONFLICT (chat_id) DO UPDATE SET"
                 " kind = excluded.kind, parsed_messages = excluded.parsed_messages,"
                 " episodes = excluded.episodes",
-                (chat.id, chat.kind.value, parsed_messages, episodes),
+                (chat.id, str(chat.kind), parsed_messages, episodes),
             )
 
     def record_episodes(self, plans: Sequence[EpisodePlan]) -> None:
@@ -194,9 +204,13 @@ class Journal:
             raise _unavailable(self._path) from error
 
 
-def open_journal(settings: IngestSettings, fingerprint: str) -> Journal:
-    """The journal for one export at `settings.journal_file`, made on first use under the episode limits of that run: another export's raises `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`."""
-    path = settings.journal_file
+def open_journal(
+    settings: IngestSettings, fingerprint: str, source: str = TELEGRAM_ID
+) -> Journal:
+    """The journal of `source` for one export, at the file `journal_file_for` names: made on first use under the episode limits of that run. Another source's raises `SOURCE_CHANGED`, another export's `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`. A journal older than the source row is adopted: with no episode it takes this run's source, with one it is Telegram's."""
+    from memory_of_you.ingest.sources import journal_file_for
+
+    path = journal_file_for(settings, source)
     limits = _limits(settings)
     connection: sqlite3.Connection | None = None
     stored = None
@@ -207,7 +221,13 @@ def open_journal(settings: IngestSettings, fingerprint: str) -> Journal:
         connection = sqlite3.connect(path, timeout=LOCK_WAIT_SECONDS)
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA)
-        if _stored(connection, LIMITS_KEY) is None and _holds_episodes(connection):
+        stored_source = _stored(connection, SOURCE_KEY)
+        if stored_source is None and _holds_episodes(connection):
+            # Older than the source row: only Telegram could have written it.
+            stored_source = TELEGRAM_ID
+        if stored_source is not None and stored_source != source:
+            failure = _other_source(source)
+        elif _stored(connection, LIMITS_KEY) is None and _holds_episodes(connection):
             # Made before the limits were pinned, so it cannot say which it was written under.
             failure = _other_limits(settings, None, limits)
         else:
@@ -215,6 +235,7 @@ def open_journal(settings: IngestSettings, fingerprint: str) -> Journal:
                 connection.executemany(
                     "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
                     [
+                        (SOURCE_KEY, source),
                         (FINGERPRINT_KEY, fingerprint),
                         ("schema_version", SCHEMA_VERSION),
                         (LIMITS_KEY, limits),
@@ -280,6 +301,15 @@ def _changed(settings: IngestSettings) -> IngestError:
         "EXPORT_CHANGED",
         "The journal belongs to another export",
         f"Remove {settings.journal_file} and {settings.graph_file} to start over",
+    )
+
+
+def _other_source(source: str) -> IngestError:
+    """`SOURCE_CHANGED`: the journal was made by another source. The hint names no graph, since one graph holds every source."""
+    return IngestError(
+        "SOURCE_CHANGED",
+        "The journal belongs to another source",
+        f"Point the journal setting at a file for {source} alone",
     )
 
 
