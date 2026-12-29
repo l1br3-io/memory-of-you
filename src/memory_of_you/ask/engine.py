@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -13,15 +13,20 @@ from memory_of_you.ask.prompt import (
     BLANK_ANSWER,
     BLOCK_SEPARATOR,
     NO_CITATION,
+    SOURCED_NO_CITATION,
     TOO_LONG_ANSWER,
     AnswerDraft,
+    CitationRef,
+    SourcedAnswerDraft,
+    SourcedCitationRef,
+    sourced_system_text,
     system_text,
     user_message,
 )
 from memory_of_you.ask.settings import AskSettings
 from memory_of_you.errors import MoyError
 from memory_of_you.graph import Graph, GraphError
-from memory_of_you.ingest import ParsedEpisode, parse_body
+from memory_of_you.ingest import TELEGRAM_ID, ParsedEpisode, parse_body
 
 LOGGER = logging.getLogger(__name__)
 ANSWER_FAILED = "ANSWER_FAILED"
@@ -67,6 +72,7 @@ class Citation:
     at: datetime | None  # timezone-aware UTC; None for a message without a time
     sender: str  # "me" for the owner's own messages
     excerpt: str  # the message text, cut at 200 characters
+    source: str = TELEGRAM_ID  # read from the episode body, never from the reply
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +81,10 @@ class Answer:
     text: str
     citations: tuple[Citation, ...]  # empty when refused
     reason: RefusalReason | None  # set when refused
+
+
+# What a reply may be: today's model, or the one that names a source with each citation.
+Draft = AnswerDraft | SourcedAnswerDraft
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,10 +167,16 @@ async def _answer(
     counts.lines = evidence.line_count
     counts.skipped = evidence.skipped
     citable = _citable(evidence)
+    # Chosen once, by the evidence: any episode of another source makes it the other ask.
+    sourced = any(
+        shown.parsed.header.source != TELEGRAM_ID for shown in evidence.episodes
+    )
+    text = sourced_system_text if sourced else system_text
+    model: type[Draft] = SourcedAnswerDraft if sourced else AnswerDraft
     added: str | None = None
     for _ in range(MAX_ASKS):
         counts.asks += 1
-        draft = await _ask(graph, evidence.bodies, asked, settings, added)
+        draft = await _ask(graph, evidence.bodies, asked, settings, added, text, model)
         if not draft.supported:
             return _refusal(RefusalReason.NOT_IN_HISTORY)
         citations = _citations(draft, citable, settings.max_citations)
@@ -199,67 +215,82 @@ async def _ask(
     bodies: Sequence[str],
     question: str,
     settings: AskSettings,
-    added: str | None = None,
-) -> AnswerDraft:
+    added: str | None,
+    text: Callable[[str | None], str],
+    model: type[Draft],
+) -> Draft:
     """Ask the model once: the system text, with the line naming the last reply's problem under it when there is one, then the evidence followed by the question."""
     messages = [
-        (SYSTEM, system_text(added)),
+        (SYSTEM, text(added)),
         (USER, user_message(bodies, question)),
     ]
     reply = await graph.complete_json(
         messages,
-        AnswerDraft,
+        model,
         model=settings.answer_model,
         max_tokens=settings.answer_max_tokens,
     )
-    return cast("AnswerDraft", reply)
+    return cast("Draft", reply)
 
 
-def _citable(evidence: Evidence) -> dict[tuple[int, int], Citation]:
-    """Each line of the evidence by the chat id and message id a reply names it by; a line shown twice can be cited once."""
-    citable: dict[tuple[int, int], Citation] = {}
+def _citable(evidence: Evidence) -> dict[tuple[str, int, int], Citation]:
+    """Each line of the evidence by its source and the chat id and message id a reply names it by; a line shown twice can be cited once."""
+    citable: dict[tuple[str, int, int], Citation] = {}
     for shown in evidence.episodes:
-        name = shown.parsed.header.chat_name
+        header = shown.parsed.header
         for line in shown.parsed.lines:
             citable.setdefault(
-                (line.chat_id, line.message_id),
+                (header.source, line.chat_id, line.message_id),
                 Citation(
                     line.chat_id,
-                    name,
+                    header.chat_name,
                     line.message_id,
                     line.at,
                     line.sender,
                     line.text[:EXCERPT_MAX_CHARS],
+                    header.source,
                 ),
             )
     return citable
 
 
 def _citations(
-    draft: AnswerDraft, citable: dict[tuple[int, int], Citation], max_citations: int
+    draft: Draft, citable: dict[tuple[str, int, int], Citation], max_citations: int
 ) -> tuple[Citation, ...]:
     """The evidence lines the draft names, in its order, each once and at most `max_citations`; a name that is no evidence line is left out."""
-    kept: dict[tuple[int, int], Citation] = {}
+    kept: dict[tuple[str, int, int], Citation] = {}
     for ref in draft.citations:
-        line = citable.get((ref.chat_id, ref.message_id))
+        key = (_named_source(ref), ref.chat_id, ref.message_id)
+        line = citable.get(key)
         if line is not None:
-            kept.setdefault((ref.chat_id, ref.message_id), line)
+            kept.setdefault(key, line)
     return tuple(list(kept.values())[:max_citations])
 
 
 def _problems(
-    draft: AnswerDraft, citations: tuple[Citation, ...], max_chars: int
+    draft: Draft, citations: tuple[Citation, ...], max_chars: int
 ) -> list[str]:
     """Why a supported draft cannot be shown, in the spec's order; empty when it can."""
     problems: list[str] = []
     if not citations:
-        problems.append(NO_CITATION)
+        no_citation = (
+            SOURCED_NO_CITATION
+            if isinstance(draft, SourcedAnswerDraft)
+            else NO_CITATION
+        )
+        problems.append(no_citation)
     text = draft.answer.strip()
     if not text:
         problems.append(BLANK_ANSWER)
     elif len(text) > max_chars:
         problems.append(TOO_LONG_ANSWER.format(max_chars=max_chars))
     return problems
+
+
+def _named_source(ref: CitationRef | SourcedCitationRef) -> str:
+    """The source a ref names: the one it gives, else Telegram's, as a line without the marker is Telegram's."""
+    given = ref.source if isinstance(ref, SourcedCitationRef) else None
+    return given or TELEGRAM_ID
 
 
 def _checked_question(question: str, max_chars: int) -> str:
