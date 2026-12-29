@@ -1,0 +1,222 @@
+"""Tests for memory_of_you.ingest.sources: the source, the id rule, the registry, the journal file of each source, and the synthetic source the tests stand on (SPEC-sources.md, Behaviour 1, 2 and 7)."""
+
+import os
+from datetime import UTC, datetime
+
+import pytest
+
+from memory_of_you.errors import MoyError
+from memory_of_you.ingest import (
+    KNOWN,
+    TELEGRAM,
+    TELEGRAM_ID,
+    TELEGRAM_TITLE,
+    Conversation,
+    IngestSettings,
+    Source,
+    find_source,
+    journal_file_for,
+    label_of,
+)
+from memory_of_you.ingest.episodes import HEADER_PREFIX
+from memory_of_you.ingest.journal import export_fingerprint
+from memory_of_you.ingest.sources import SOURCE_ID
+from memory_of_you.telegram_export import Chat, ChatKind, load_export
+from tests.memory_of_you.fakes.source import (
+    SAMPLE,
+    SAMPLE_FILE,
+    read_sample,
+    sample_fingerprint,
+    write_sample,
+)
+
+WORK = Chat(123, "Work group", ChatKind.PRIVATE_SUPERGROUP)
+
+
+@pytest.fixture(autouse=True)
+def no_moy_variables(monkeypatch):
+    """No MOY_* variable leaks in from the shell."""
+    for name in list(os.environ):
+        if name.startswith("MOY_"):
+            monkeypatch.delenv(name)
+
+
+def source(
+    source_id: str = "sample", label: str = "Sample", title: str = "Sample thread"
+) -> Source:
+    """A source of the given id, label and title, reading nothing."""
+    return Source(source_id, label, title, read_sample, sample_fingerprint)
+
+
+# ---- The id rule (abuse, first): what cannot be a source ----
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "Files",
+        "TELEGRAM",
+        "../x",
+        "a b",
+        "",
+        "a" * 17,
+        "a\nb",
+        "1abc",
+        "_abc",
+    ],
+    ids=[
+        "a-capital",
+        "an-upper-case-word",
+        "a-path",
+        "a-space",
+        "empty",
+        "seventeen-characters",
+        "a-line-break",
+        "a-digit-first",
+        "an-underscore-first",
+    ],
+)
+def test_an_id_that_breaks_the_rule_is_refused_as_the_source_is_built(bad):
+    with pytest.raises(ValueError):
+        source(bad)
+
+
+@pytest.mark.parametrize("good", ["t", "telegram", "sample", "a1_b2", "a" * 16])
+def test_an_id_that_fits_the_rule_is_kept_whole(good):
+    assert source(good).id == good
+
+
+def test_the_rule_is_whole_and_not_a_beginning():
+    assert SOURCE_ID.fullmatch("sample") is not None
+    assert SOURCE_ID.fullmatch("sample more") is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", " Sample thread", "Sample thread ", "Note: hello", "Two\nlines"],
+    ids=[
+        "empty",
+        "a-leading-space",
+        "a-trailing-space",
+        "a-colon-and-space",
+        "a-line-break",
+    ],
+)
+def test_a_title_a_header_could_not_read_back_is_refused(bad):
+    with pytest.raises(ValueError):
+        source(title=bad)
+
+
+@pytest.mark.parametrize("bad", ["", "Two\nlines"], ids=["empty", "a-line-break"])
+def test_a_label_that_is_no_line_is_refused(bad):
+    with pytest.raises(ValueError):
+        source(label=bad)
+
+
+# ---- The one source this build knows ----
+
+
+def test_telegram_is_the_source_this_build_knows_and_the_only_one():
+    assert TELEGRAM_ID == "telegram"
+    assert TELEGRAM_TITLE == "Telegram chat"
+    assert TELEGRAM == Source(
+        TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, load_export, export_fingerprint
+    )
+    assert KNOWN == (TELEGRAM,)
+
+
+def test_the_header_prefix_is_the_title_and_is_what_it_was():
+    assert HEADER_PREFIX == "# Telegram chat "
+    assert HEADER_PREFIX == f"# {TELEGRAM_TITLE} "
+
+
+# ---- The registry ----
+
+ADDED = (TELEGRAM, SAMPLE)
+
+
+def test_a_source_is_found_by_its_id_and_an_unknown_one_is_not():
+    assert find_source("telegram") is TELEGRAM
+    assert find_source("sample") is None
+    assert find_source("sample", ADDED) is SAMPLE
+
+
+def test_a_label_is_the_registrys_or_the_id_itself():
+    assert label_of("telegram") == "Telegram"
+    assert label_of("files") == "files"
+    assert label_of("sample", ADDED) == "Sample"
+
+
+# ---- The journal file of each source ----
+
+
+def test_without_a_configured_path_each_source_has_its_own_journal_file(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+
+    assert journal_file_for(settings) == tmp_path / "ingest.db"
+    assert journal_file_for(settings, TELEGRAM_ID) == tmp_path / "ingest.db"
+    assert journal_file_for(settings, "sample") == tmp_path / "ingest-sample.db"
+
+
+def test_a_configured_path_is_the_journal_file_of_every_source(tmp_path):
+    configured = tmp_path / "elsewhere" / "mine.db"
+    settings = IngestSettings(data_dir=tmp_path, journal_path=configured)
+
+    assert journal_file_for(settings) == configured
+    assert journal_file_for(settings, "sample") == configured
+
+
+# ---- A conversation, as the pipeline reads one ----
+
+
+def test_a_telegram_chat_and_the_samples_thread_are_conversations(tmp_path):
+    write_sample(tmp_path)
+
+    assert isinstance(WORK, Conversation)
+    assert isinstance(read_sample(tmp_path).chats[0], Conversation)
+
+
+# ---- The synthetic source ----
+
+
+def test_the_sample_is_the_source_the_spec_names():
+    assert SAMPLE == Source(
+        "sample", "Sample", "Sample thread", read_sample, sample_fingerprint
+    )
+    assert (SAMPLE_FILE, SAMPLE.id, SAMPLE.label, SAMPLE.title) == (
+        "sample.json",
+        "sample",
+        "Sample",
+        "Sample thread",
+    )
+
+
+def test_the_sample_reads_its_file_into_the_canonical_stream(tmp_path):
+    write_sample(tmp_path)
+
+    export = read_sample(tmp_path)
+
+    (thread,) = export.chats
+    assert (thread.id, thread.name, str(thread.kind)) == (7, "Trip plans", "thread")
+    (line,) = export.messages(7)
+    assert (line.chat_id, line.id, line.text) == (7, 1, "Book the train")
+    assert line.at == datetime(2024, 5, 3, 9, 0, tzinfo=UTC)
+    assert line.is_mine is True
+    assert export.message_count() == 1
+
+
+def test_a_folder_without_the_file_is_the_samples_own_error(tmp_path):
+    with pytest.raises(MoyError) as raised:
+        read_sample(tmp_path)
+
+    assert raised.value.code == "SAMPLE_NOT_FOUND"
+
+
+def test_the_samples_fingerprint_is_its_files_size_time_and_two_counts(tmp_path):
+    write_sample(tmp_path)
+    export = read_sample(tmp_path)
+    stat = (tmp_path / SAMPLE_FILE).stat()
+
+    assert (
+        sample_fingerprint(tmp_path, export) == f"{stat.st_size}:{stat.st_mtime_ns}:1:1"
+    )

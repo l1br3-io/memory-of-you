@@ -10,7 +10,10 @@ from datetime import UTC, datetime, timedelta
 from memory_of_you.ingest.settings import IngestSettings
 from memory_of_you.telegram_export.model import Chat, Message
 
-HEADER_PREFIX = "# Telegram chat "
+TELEGRAM_ID = "telegram"
+# The title a header begins with; the prefix is the title after "# ", and a space.
+TELEGRAM_TITLE = "Telegram chat"
+HEADER_PREFIX = f"# {TELEGRAM_TITLE} "
 UNNAMED = "(unnamed)"
 OWN_LABEL = "me"
 TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
