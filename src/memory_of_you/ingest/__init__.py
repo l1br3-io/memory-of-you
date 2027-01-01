@@ -19,15 +19,14 @@ from memory_of_you.ingest.journal import (
 )
 from memory_of_you.ingest.runner import ChatProgress, IngestReport, run_ingest
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.sources import (
-    KNOWN,
-    TELEGRAM,
-    Conversation,
+from memory_of_you.ingest.source import (
     Source,
     find_source,
     journal_file_for,
     label_of,
 )
+from memory_of_you.ingest.sources import KNOWN, TELEGRAM
+from memory_of_you.telegram_export.model import Conversation
 
 __all__ = [
     "KNOWN",

@@ -26,8 +26,6 @@ from memory_of_you.telegram_export import ExportError
 RECONCILED = 0
 FAILED_EPISODES = 1
 COULD_NOT_START = 2
-# A chat id is 13 characters at most for the chats Telegram hands out, and a kind 18; a longer one only widens its row.
-ROW = "{:>13}  {:<18}  {:>8}  {:>8}  {:>4}  {:>6}"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -164,11 +162,15 @@ async def _real_run(
 
 
 def _report(report: IngestReport) -> str:
-    """What a run prints: one row per chat with its id, kind and counts, then what a catch-up adds, then whether every message arrived. Ids and counts alone: never a name or a text."""
-    lines = [ROW.format("Chat", "Kind", "Messages", "Episodes", "Done", "Failed")]
+    """What a run prints: one row per chat with its id, kind and counts, then the reading's account when it holds something, then what a catch-up adds, then whether every message arrived. Ids and counts alone: never a name or a text."""
+    # A chat id is 13 characters at most for the chats Telegram hands out, and a
+    # file's id is 15; a longer one only widens its row, the header with it.
+    width = max([13, *(len(str(chat.chat_id)) for chat in report.chats)])
+    row = f"{{:>{width}}}  {{:<18}}  {{:>8}}  {{:>8}}  {{:>4}}  {{:>6}}"
+    lines = [row.format("Chat", "Kind", "Messages", "Episodes", "Done", "Failed")]
     for chat in report.chats:
         lines.append(
-            ROW.format(
+            row.format(
                 chat.chat_id,
                 chat.kind,
                 chat.parsed_messages,
@@ -177,6 +179,7 @@ def _report(report: IngestReport) -> str:
                 chat.episodes_failed,
             )
         )
+    lines.extend(_account_lines(report))
     messages = sum(chat.parsed_messages for chat in report.chats)
     if report.was_catch_up:
         episodes = sum(chat.episodes for chat in report.chats)
@@ -200,3 +203,36 @@ def _report(report: IngestReport) -> str:
             f"Reconciled: no, {report.ingested_messages()} of {report.export_messages} messages"
         )
     return "\n".join(lines)
+
+
+def _account_lines(report: IngestReport) -> list[str]:
+    """The reading's account, each line only when it holds something; the reasons come in the order the reader gave them, `SKIPPED_REASONS`' order, with no zero count."""
+    account = report.account
+    characters = account.characters
+    lines: list[str] = []
+    if account.skipped:
+        not_read = sum(count for _, count in account.skipped)
+        reasons = ", ".join(f"{reason} {count}" for reason, count in account.skipped)
+        # The files read are the ones that gave text: one conversation each.
+        lines.append(f"Files: {len(report.chats)} read, {not_read} not read: {reasons}")
+    if (
+        characters.placed,
+        characters.whitespace,
+        characters.separators,
+    ) != (0, 0, 0) or account.not_placed:
+        shown = (
+            f"Characters: {characters.placed} placed, {characters.whitespace}"
+            f" whitespace, {characters.separators} separators"
+        )
+        if account.not_placed:
+            not_placed = sum(count for _, count in account.not_placed)
+            names = ", ".join(f"{name} {count}" for name, count in account.not_placed)
+            shown += f", {not_placed} not placed ({names})"
+        lines.append(shown)
+    if account.parts_not_read:
+        parts = sum(count for _, count in account.parts_not_read)
+        names = ", ".join(f"{name} {count}" for name, count in account.parts_not_read)
+        lines.append(f"Parts not read: {parts} ({names})")
+    if account.notes:
+        lines.append(f"Parser notes: {account.notes}, counted and not shown")
+    return lines

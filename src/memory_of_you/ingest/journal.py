@@ -8,18 +8,14 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import Self
 
 from memory_of_you.errors import MoyError
 from memory_of_you.ingest.episodes import TELEGRAM_ID, EpisodePlan
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export.model import Export
+from memory_of_you.ingest.source import journal_file_for
+from memory_of_you.telegram_export.model import Conversation, Export
 from memory_of_you.telegram_export.parser import RESULT_FILE
-
-if TYPE_CHECKING:
-    # `sources` reads `export_fingerprint` from this module as it is imported, so
-    # nothing of it is imported here while the program runs.
-    from memory_of_you.ingest.sources import Conversation
 
 SCHEMA_VERSION = "2"
 # One run uses the journal at a time. A second one holding it is refused, not waited for.
@@ -311,7 +307,6 @@ def open_journal(
             "This export does not say which account made it",
             "Export again with personal information selected",
         )
-    from memory_of_you.ingest.sources import journal_file_for
 
     path = journal_file_for(settings, source)
     limits = _limits(settings)
@@ -403,7 +398,6 @@ def read_journal(
     settings: IngestSettings, source: str = TELEGRAM_ID, *, instance: str | None = None
 ) -> Journal | None:
     """The journal of `source`, opened only to read: `None` when no journal file is there, else a `Journal` on a connection opened `mode=ro`. It makes the checks a catch-up's dry run makes — another source's raises `SOURCE_CHANGED`, one written under other limits `LIMITS_CHANGED`, one of another account or of no account `INSTANCE_CHANGED`, and one whose done rows hold no ids `CATCH_UP_UNSUPPORTED` — and one that cannot be opened `JOURNAL_UNAVAILABLE`. A method that writes raises `JOURNAL_UNAVAILABLE` on it, since SQLite refuses the write."""
-    from memory_of_you.ingest.sources import journal_file_for
 
     path = journal_file_for(settings, source)
     if not path.is_file():

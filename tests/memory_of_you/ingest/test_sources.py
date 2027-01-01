@@ -8,12 +8,13 @@ from pathlib import Path
 import pytest
 
 from memory_of_you.errors import MoyError
+from memory_of_you.files import FILES, read_folder
+from memory_of_you.files.fingerprint import folder_fingerprint
 from memory_of_you.ingest import (
     KNOWN,
     TELEGRAM,
     TELEGRAM_ID,
     TELEGRAM_TITLE,
-    Conversation,
     EpisodePlan,
     IngestError,
     IngestSettings,
@@ -32,8 +33,14 @@ from memory_of_you.ingest.journal import (
     SOURCE_KEY,
     export_fingerprint,
 )
-from memory_of_you.ingest.sources import SOURCE_ID, telegram_instance
-from memory_of_you.telegram_export import Chat, ChatKind, load_export
+from memory_of_you.ingest.source import SOURCE_ID, Account, Reading
+from memory_of_you.ingest.sources import (
+    read_export,
+    reading_fingerprint,
+    telegram_instance,
+)
+from memory_of_you.telegram_export import Chat, ChatKind, Export, load_export
+from memory_of_you.telegram_export.model import Conversation
 from tests.memory_of_you.fakes.source import (
     SAMPLE,
     SAMPLE_FILE,
@@ -42,6 +49,7 @@ from tests.memory_of_you.fakes.source import (
     sample_fingerprint,
     write_sample,
 )
+from tests.memory_of_you.ingest.test_runner import two_chats, write_export
 
 WORK = Chat(123, "Work group", ChatKind.PRIVATE_SUPERGROUP)
 TRIP = Thread(7, "Trip plans")
@@ -215,26 +223,53 @@ def test_a_label_that_is_no_line_is_refused(bad):
         source(label=bad)
 
 
-# ---- The one source this build knows ----
+# ---- The sources this build knows ----
 
 
-def test_telegram_is_the_source_this_build_knows_and_the_only_one():
+def test_telegram_and_files_are_the_sources_this_build_knows():
     assert TELEGRAM_ID == "telegram"
     assert TELEGRAM_TITLE == "Telegram chat"
     assert TELEGRAM == Source(
         TELEGRAM_ID,
         "Telegram",
         TELEGRAM_TITLE,
-        load_export,
-        export_fingerprint,
+        read_export,
+        reading_fingerprint,
         instance=telegram_instance,
     )
-    assert KNOWN == (TELEGRAM,)
+    assert FILES == Source(
+        "files", "Files", "File", read_folder, folder_fingerprint, form="document"
+    )
+    assert KNOWN == (TELEGRAM, FILES)
 
 
 def test_the_header_prefix_is_the_title_and_is_what_it_was():
     assert HEADER_PREFIX == "# Telegram chat "
     assert HEADER_PREFIX == f"# {TELEGRAM_TITLE} "
+
+
+# ---- Telegram reads into a reading (Task 3) ----
+
+
+def test_telegrams_read_gives_a_reading_whose_account_is_empty(tmp_path):
+    export_dir = write_export(tmp_path, two_chats())
+
+    reading = TELEGRAM.read(export_dir, settings_in(tmp_path / "data"))
+
+    assert isinstance(reading, Reading)
+    assert reading.account == Account()
+    assert reading.export == load_export(export_dir)
+
+
+def test_telegrams_fingerprint_is_the_exports_own_string_read_from_the_reading(
+    tmp_path,
+):
+    export_dir = write_export(tmp_path, two_chats())
+    reading = TELEGRAM.read(export_dir, settings_in(tmp_path / "data"))
+
+    assert TELEGRAM.fingerprint(export_dir, reading) == export_fingerprint(
+        export_dir, load_export(export_dir)
+    )
 
 
 # ---- The registry ----
@@ -243,14 +278,16 @@ ADDED = (TELEGRAM, SAMPLE)
 
 
 def test_a_source_is_found_by_its_id_and_an_unknown_one_is_not():
-    assert find_source("telegram") is TELEGRAM
-    assert find_source("sample") is None
+    assert find_source("telegram", KNOWN) is TELEGRAM
+    assert find_source("sample", KNOWN) is None
     assert find_source("sample", ADDED) is SAMPLE
 
 
 def test_a_label_is_the_registrys_or_the_id_itself():
-    assert label_of("telegram") == "Telegram"
-    assert label_of("files") == "files"
+    assert label_of("telegram", KNOWN) == "Telegram"
+    # `files` is the source the next module adds, so the unknown id here is one
+    # no build knows.
+    assert label_of("notes", KNOWN) == "notes"
     assert label_of("sample", ADDED) == "Sample"
 
 
@@ -280,7 +317,20 @@ def test_a_telegram_chat_and_the_samples_thread_are_conversations(tmp_path):
     write_sample(tmp_path)
 
     assert isinstance(WORK, Conversation)
-    assert isinstance(read_sample(tmp_path).chats[0], Conversation)
+    reading = read_sample(tmp_path, settings_in(tmp_path))
+    assert isinstance(reading.export.chats[0], Conversation)
+
+
+def test_export_of_builds_an_export_any_reader_can_give(tmp_path):
+    write_sample(tmp_path)
+    line = read_sample(tmp_path, settings_in(tmp_path)).export.messages(7)[0]
+
+    export = Export.of(1, [TRIP], {7: (line,)})
+
+    assert export.owner_id == 1
+    assert export.chats == [TRIP]
+    assert export.messages(7) == (line,)
+    assert export.message_count() == 1
 
 
 # ---- The synthetic source ----
@@ -301,7 +351,7 @@ def test_the_sample_is_the_source_the_spec_names():
 def test_the_sample_reads_its_file_into_the_canonical_stream(tmp_path):
     write_sample(tmp_path)
 
-    export = read_sample(tmp_path)
+    export = read_sample(tmp_path, settings_in(tmp_path)).export
 
     (thread,) = export.chats
     assert (thread.id, thread.name, str(thread.kind)) == (7, "Trip plans", "thread")
@@ -314,18 +364,19 @@ def test_the_sample_reads_its_file_into_the_canonical_stream(tmp_path):
 
 def test_a_folder_without_the_file_is_the_samples_own_error(tmp_path):
     with pytest.raises(MoyError) as raised:
-        read_sample(tmp_path)
+        read_sample(tmp_path, settings_in(tmp_path))
 
     assert raised.value.code == "SAMPLE_NOT_FOUND"
 
 
 def test_the_samples_fingerprint_is_its_files_size_time_and_two_counts(tmp_path):
     write_sample(tmp_path)
-    export = read_sample(tmp_path)
+    reading = read_sample(tmp_path, settings_in(tmp_path))
     stat = (tmp_path / SAMPLE_FILE).stat()
 
     assert (
-        sample_fingerprint(tmp_path, export) == f"{stat.st_size}:{stat.st_mtime_ns}:1:1"
+        sample_fingerprint(tmp_path, reading)
+        == f"{stat.st_size}:{stat.st_mtime_ns}:1:1"
     )
 
 

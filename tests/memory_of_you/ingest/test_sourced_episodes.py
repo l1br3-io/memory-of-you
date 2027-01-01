@@ -102,7 +102,7 @@ def test_premise_a_body_in_the_old_form_parses_as_telegrams():
 
 def test_the_samples_episode_is_exactly_its_own(tmp_path):
     write_sample(tmp_path)
-    export = read_sample(tmp_path)
+    export = read_sample(tmp_path, IngestSettings()).export
     (thread,) = export.chats
 
     (plan,) = plan_chat(thread, export.messages(7), IngestSettings(), SAMPLE)

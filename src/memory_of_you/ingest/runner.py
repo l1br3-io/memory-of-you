@@ -15,8 +15,10 @@ from memory_of_you.ingest.journal import (
     read_journal,
 )
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.sources import TELEGRAM, Conversation, Source
+from memory_of_you.ingest.source import Account, Reading, Source
+from memory_of_you.ingest.sources import TELEGRAM
 from memory_of_you.telegram_export import Export
+from memory_of_you.telegram_export.model import Conversation
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,8 +40,10 @@ class IngestReport:
     storage_form: str  # "file", "directory" or "none"
     owner_known: bool
     was_dry_run: bool
+    # What the reading did not place; Telegram's is empty, and prints nothing.
+    account: Account = field(default_factory=Account)
     # The messages in the episodes marked done; kept out of comparisons and of the repr.
-    _done_messages: int = field(compare=False, repr=False)
+    _done_messages: int = field(compare=False, repr=False, default=0)
     # The catch-up's four, at their plain-run values when no catch-up was asked for.
     was_catch_up: bool = False
     already_ingested: int = 0  # messages of this export the graph held before the run
@@ -64,29 +68,32 @@ async def run_ingest(
     """One run over a folder, read by `source`: every conversation parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph and picks up where the last run stopped. The journal is the source's own. Asked with `catch_up=True`, the run plans what the graph does not hold yet, from the journal's coverage alone, and adds it; a source that cannot be caught up, an export or a journal of another account, and a journal that cannot say which messages it holds are refused before anything is recorded or sent."""
     if not dry_run and graph is None:
         raise ValueError("A real run needs an open graph, given to it by its caller")
-    export = source.read(export_dir)
+    reading = source.read(export_dir, settings)
+    export = reading.export
     if catch_up:
         return await _catch_up(
-            export_dir, export, settings, graph, dry_run, retry_failed, source
+            export_dir, reading, settings, graph, dry_run, retry_failed, source
         )
     instance = None if source.instance is None else source.instance(export_dir, export)
     planned = _plan(export, settings, source)
     if dry_run:
-        return _dry_report(export, planned)
+        return _dry_report(export, planned, reading.account)
     _check_plan(export, planned)
     with open_journal(
-        settings, source.fingerprint(export_dir, export), source.id, instance=instance
+        settings, source.fingerprint(export_dir, reading), source.id, instance=instance
     ) as journal:
         _record(journal, export, planned)
         if retry_failed:
             journal.reset_failed()
         await _write(planned, journal, graph, settings.max_attempts)
-        return _real_report(export, planned, journal, await graph.health())
+        return _real_report(
+            export, planned, journal, await graph.health(), reading.account
+        )
 
 
 async def _catch_up(
     export_dir: Path,
-    export: Export,
+    reading: Reading,
     settings: IngestSettings,
     graph: Graph | None,
     dry_run: bool,
@@ -94,6 +101,7 @@ async def _catch_up(
     source: Source,
 ) -> IngestReport:
     """A catch-up: the source must say which account an export is made from, the journal is opened with it and `catch_up=True`, and each chat is planned from the coverage of the journal alone, its new stretches on their own."""
+    export = reading.export
     if source.instance is None:
         raise IngestError(
             "CATCH_UP_UNSUPPORTED",
@@ -107,10 +115,10 @@ async def _catch_up(
         planned, already, gone = _catch_up_plan(export, settings, source, coverage)
         if journal is not None:
             journal.close()
-        return _catch_up_dry_report(export, planned, already, gone)
+        return _catch_up_dry_report(export, planned, already, gone, reading.account)
     with open_journal(
         settings,
-        source.fingerprint(export_dir, export),
+        source.fingerprint(export_dir, reading),
         source.id,
         instance=instance,
         catch_up=True,
@@ -123,7 +131,13 @@ async def _catch_up(
             journal.reset_failed()
         await _write(planned, journal, graph, settings.max_attempts)
         return _catch_up_report(
-            export, planned, journal, await graph.health(), already, gone
+            export,
+            planned,
+            journal,
+            await graph.health(),
+            already,
+            gone,
+            reading.account,
         )
 
 
@@ -240,13 +254,16 @@ def _episode(plan: EpisodePlan) -> EpisodeInput:
         plan.body,
         plan.source_description,
         plan.reference_time,
+        form=plan.form,
     )
 
 
 def _dry_report(
-    export: Export, planned: Sequence[tuple[Conversation, list[EpisodePlan]]]
+    export: Export,
+    planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
+    account: Account,
 ) -> IngestReport:
-    """What a dry run reports: every chat with its parsed and episode counts, and nothing done or written."""
+    """What a dry run reports: every chat with its parsed and episode counts, the reading's account, and nothing done or written."""
     return IngestReport(
         chats=tuple(
             ChatProgress(
@@ -265,6 +282,7 @@ def _dry_report(
         storage_form="none",
         owner_known=export.owner_id is not None,
         was_dry_run=True,
+        account=account,
         _done_messages=0,
         export_messages=export.message_count(),
     )
@@ -275,6 +293,7 @@ def _catch_up_dry_report(
     planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     already: int,
     gone: int,
+    account: Account,
 ) -> IngestReport:
     """What a dry catch-up reports: every chat with its new messages and this run's episodes, and nothing done, written or read back."""
     return IngestReport(
@@ -300,6 +319,7 @@ def _catch_up_dry_report(
         already_ingested=already,
         no_longer_in_export=gone,
         export_messages=export.message_count(),
+        account=account,
     )
 
 
@@ -308,6 +328,7 @@ def _real_report(
     planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     journal: Journal,
     health: GraphHealth,
+    account: Account,
 ) -> IngestReport:
     """What a real run reports, read from the journal: each chat's done and failed episodes, and whether every parsed message sits in a done episode."""
     done_messages = journal.done_messages()
@@ -329,6 +350,7 @@ def _real_report(
         storage_form=health.storage_form,
         owner_known=export.owner_id is not None,
         was_dry_run=False,
+        account=account,
         _done_messages=ingested,
         export_messages=export.message_count(),
     )
@@ -341,6 +363,7 @@ def _catch_up_report(
     health: GraphHealth,
     already: int,
     gone: int,
+    account: Account,
 ) -> IngestReport:
     """What a real catch-up reports, read from the journal: each chat's new messages and the episodes planned for them, with their done and failed among this run's plan alone; the last line's counts over old and new episodes of this export's chats."""
     states = journal.states()
@@ -386,4 +409,5 @@ def _catch_up_report(
         already_ingested=already,
         no_longer_in_export=gone,
         export_messages=export.message_count(),
+        account=account,
     )

@@ -58,17 +58,19 @@ The pack's `rust-best-practices` stays installed for pack integrity; it governs
 nothing here unless a measured hot path later moves to Rust (the agreed service
 boundary keeps that door open).
 
-## A walk — ask the owner first
+## Everything is proven headless
 
-A **walk** — proof a headless run cannot give: a runtime check against real audio
-hardware (microphone capture, STT latency, TTS playback), a browser session against
-the running app, an install/package run on a target platform, or a script written to
-exercise a runtime behavior — → **ask the owner first**: one structured question
-before any walk is written or built, and until the answer is yes the spec and the
-plan carry none. An approved walk is owner-run: the agent never runs it; it hands
-over one concise instruction — the steps to walk, the build to install, the evidence
-each clause needs — and records only the owner's reported result. The agent never
-marks a runtime row green.
+Owner ruling, 2027-01-01, replacing the walk rule carried from DropTerm. There is no
+walk and no owner-run proof: every task, every row and every checkpoint is proven by
+a test a headless run executes, and the agent ticks what its test proves. What a real
+run would touch is faked at its boundary and the fake is tested: a microphone, a
+speaker and a phone's browser are a fake capture, playback and device engine; a
+browser session against the app is the component tests and the API's TestClient; an
+install on a target platform is a container or a clean-checkout run the test makes.
+A task that would have needed hardware names the fake it tests against, and the fake
+lives under `tests/` alone. Nothing is left unticked for the owner to try, and no
+checkpoint waits on a runtime review. A finding that only a real device could show
+is written on the task's list for the owner, as a note and never as an open row.
 
 ## Slash commands
 
@@ -105,7 +107,9 @@ other personas**; orchestration belongs to slash commands and the main session (
   `helpers`) — the pack's balanced-modules principle over line arithmetic.
 - Unit tests live in `tests/` (pytest); engine/ingest integration tests that need a
   running Ollama skip automatically when it is unreachable, so the gate stays green
-  offline. Ollama-dependent behavior is a walk question, not a unit-test claim.
+  offline. Ollama-dependent behavior is proven against a fake Ollama under `tests/`,
+  never a unit-test claim about the real one; what the real model's answers are worth
+  is a note for the owner.
 - Secrets and personal data: the data directory (`MOY_DATA_DIR`), chat exports,
   audio, and the graph file are never committed, never logged, and never leave the
   machine. Cloud LLM/voice calls are opt-in features only, never defaults.
