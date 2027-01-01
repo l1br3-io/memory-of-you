@@ -141,9 +141,13 @@ def plan_chat(
         TELEGRAM_ID if source is None else source.id,
         TELEGRAM_TITLE if source is None else source.title,
     )
-    # The form is the source's: Telegram's, when no source is given, is a
-    # conversation, as every episode of today is.
-    form = "conversation" if source is None else source.form
+    # The form is the conversation's own when it carries one, else the source's:
+    # Telegram's, when no source is given, is a conversation, as every episode
+    # of today is. A document of an export carries `document` (carried
+    # 2027-01-01 from telegram-media, its Task 9).
+    form = getattr(chat, "form", None) or (
+        "conversation" if source is None else source.form
+    )
     header_line = _header(header)
     plans: list[EpisodePlan] = []
     episode: list[Message] = []

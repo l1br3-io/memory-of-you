@@ -18,8 +18,7 @@ from pathlib import Path
 import pytest
 from pydantic import Field
 
-from memory_of_you.files import FileText
-from memory_of_you.files.folder import _file_id, _kind
+from memory_of_you.files import FileText, file_id, kind_of
 from memory_of_you.files.text_file import read_file, split
 from memory_of_you.ingest.episodes import plan_chat
 from memory_of_you.ingest.settings import IngestSettings
@@ -153,16 +152,16 @@ def test_plan_chat_takes_start_as_a_keyword_with_the_default_zero():
 
 def test_local_files_holds_the_kind_and_the_path_id_as_functions():
     # The signatures as they are found today, written down (Task 1, premise 4).
-    assert str(inspect.signature(_kind)) == "(path: str) -> str | None"
-    assert _kind("notes.md") == "text"
-    assert _kind("report.PDF") == "pdf"
-    assert _kind("archive.tar") is None
-    assert str(inspect.signature(_file_id)) == "(path: str) -> int"
+    assert str(inspect.signature(kind_of)) == "(path: str) -> str | None"
+    assert kind_of("notes.md") == "text"
+    assert kind_of("report.PDF") == "pdf"
+    assert kind_of("archive.tar") is None
+    assert str(inspect.signature(file_id)) == "(path: str) -> int"
     path = "a/notes.md"
     expected = int.from_bytes(
         sha256(unicodedata.normalize("NFC", path).encode("utf-8")).digest()[:6], "big"
     )
-    assert _file_id(path) == expected
+    assert file_id(path) == expected
     assert len(str(expected)) <= 15
 
 

@@ -32,7 +32,7 @@ KINDS = {
     "pptx": SLIDES_SUFFIXES,
 }
 
-from memory_of_you.files.folder import Document, read_folder
+from memory_of_you.files.folder import Document, file_id, kind_of, read_folder
 from memory_of_you.files.text_file import FileText, Skipped, read_file
 from memory_of_you.ingest.source import Characters
 
@@ -62,6 +62,8 @@ __all__ = [
     "Document",
     "FileText",
     "Skipped",
+    "file_id",
+    "kind_of",
     "read_file",
     "read_folder",
 ]

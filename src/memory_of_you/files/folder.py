@@ -40,8 +40,8 @@ class Document:
         return self.path
 
 
-def _file_id(path: str) -> int:
-    """The first six bytes of the SHA-256 of the path in NFC, as an integer; stable under a touch and a copy, moved by a rename."""
+def file_id(path: str) -> int:
+    """The first six bytes of the SHA-256 of the path in NFC, as an integer; stable under a touch and a copy, moved by a rename. The id of every conversation a file becomes, a folder's and a Telegram document's alike (carried 2027-01-01 from telegram-media, its Task 9)."""
     digest = sha256(unicodedata.normalize("NFC", path).encode("utf-8")).digest()
     return int.from_bytes(digest[:_ID_BYTES], "big")
 
@@ -180,14 +180,14 @@ def _read(
     if not _nameable(rel):
         _count(skipped, "name")
         return None, None
-    kind = _kind(rel)
+    kind = kind_of(rel)
     if kind is None:
         _count(skipped, "unknown kind")
         return None, None
     if info.st_size > settings.files_max_bytes:
         _count(skipped, "too large")
         return None, None
-    document = Document(_file_id(rel), unicodedata.normalize("NFC", rel), kind)
+    document = Document(file_id(rel), unicodedata.normalize("NFC", rel), kind)
     try:
         return document, read_file(path, kind, settings)
     except Skipped as skipped_file:
@@ -208,7 +208,7 @@ def _nameable(path: str) -> bool:
     return path.isprintable()
 
 
-def _kind(path: str) -> str | None:
+def kind_of(path: str) -> str | None:
     """The kind the suffix names, in any case of letter; `None` when none does."""
     suffix = posixpath.splitext(path)[1].lower()
     for kind, suffixes in KINDS.items():

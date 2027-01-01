@@ -205,22 +205,22 @@ def test_a_folder_that_cannot_be_listed_is_counted_and_the_walk_goes_on(tmp_path
 
 
 def test_an_id_is_the_first_six_bytes_of_the_path_s_digest_in_nfc():
-    from memory_of_you.files.folder import _file_id
+    from memory_of_you.files.folder import file_id
 
     expected = int.from_bytes(
         sha256(normalize("NFC", "notes/ideas.md").encode("utf-8")).digest()[:6], "big"
     )
 
-    assert _file_id("notes/ideas.md") == expected
+    assert file_id("notes/ideas.md") == expected
 
 
 def test_an_id_survives_a_touch_and_a_copy_and_moves_with_a_name():
-    from memory_of_you.files.folder import _file_id
+    from memory_of_you.files.folder import file_id
 
-    assert _file_id("notes/ideas.md") == _file_id("notes/ideas.md")
-    assert _file_id("notes/ideas.md") != _file_id("notes/other.md")
-    assert _file_id("ideas.md") != _file_id("notes/ideas.md")
-    assert _file_id("café.txt") == _file_id(normalize("NFD", "café.txt"))
+    assert file_id("notes/ideas.md") == file_id("notes/ideas.md")
+    assert file_id("notes/ideas.md") != file_id("notes/other.md")
+    assert file_id("ideas.md") != file_id("notes/ideas.md")
+    assert file_id("café.txt") == file_id(normalize("NFD", "café.txt"))
 
 
 def test_two_entries_with_one_id_are_refused_and_nothing_is_written(
@@ -233,7 +233,7 @@ def test_two_entries_with_one_id_are_refused_and_nothing_is_written(
 
     monkeypatch.setattr(
         folder_module,
-        "_file_id",
+        "file_id",
         lambda path: int.from_bytes(
             sha256(normalize("NFC", path).encode("utf-8")).digest()[:1], "big"
         ),
@@ -253,9 +253,9 @@ def test_an_nfc_name_is_what_the_header_and_the_id_keep(tmp_path):
 
     (document,) = reading.export.chats
     assert document.path == normalize("NFC", "café.txt")
-    from memory_of_you.files.folder import _file_id
+    from memory_of_you.files.folder import file_id
 
-    assert document.id == _file_id(normalize("NFC", "café.txt"))
+    assert document.id == file_id(normalize("NFC", "café.txt"))
 
 
 # ---- The two caps ----

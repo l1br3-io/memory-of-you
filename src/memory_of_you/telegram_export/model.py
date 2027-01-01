@@ -73,6 +73,16 @@ class Chat:
 
 
 @dataclass(frozen=True, slots=True)
+class DocumentConversation:
+    """A document of an export as a conversation (SPEC-telegram-media.md, Task 9): the three fields `Conversation` reads and the `form` `plan_chat` takes before its source's, which a `Chat`, frozen with three fields, cannot carry."""
+
+    id: int
+    name: str | None
+    kind: str = "document"
+    form: str = "document"
+
+
+@dataclass(frozen=True, slots=True)
 class Message:
     chat_id: int
     id: int  # Telegram message id; may be negative
