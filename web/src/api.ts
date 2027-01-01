@@ -15,6 +15,9 @@ import type {
   ModelInfo,
   OllamaState,
   RefusalReason,
+  SpeechHealth,
+  SpeechState,
+  TranscribeResult,
 } from './types'
 
 // The server gives up at 120 seconds. The client waits longer, then lets go,
@@ -125,6 +128,15 @@ function cloudHealth(value: unknown): CloudHealth | null {
   return { state, model, host, missing: [...missing] }
 }
 
+// The speech as health reports it: set up or not, and the language in force.
+function speechHealth(value: unknown): SpeechHealth | null {
+  if (!isRecord(value)) return null
+  const { state, language } = value
+  if (!isOneOf<SpeechState>(state, ['OFF', 'NOT_READY', 'READY'])) return null
+  if (!isTextOrNull(language)) return null
+  return { state, language }
+}
+
 function answerReply(body: unknown): AnswerReply | ApiError | null {
   if (!isRecord(body)) return null
   const { error, status, model, answer, refusal } = body
@@ -158,6 +170,14 @@ function healthReply(body: unknown): HealthReply | null {
   if (!isRecord(body) || !isRecord(body.ollama) || !isRecord(body.graph)) return null
   const cloud = cloudHealth(body.cloud)
   if (cloud === null) return null
+  // A reply of an older server carries no speech, which is read as none; one
+  // that carries a speech the page does not know cannot be read at all.
+  let speech: SpeechHealth | undefined
+  if (body.speech !== undefined) {
+    const checked = speechHealth(body.speech)
+    if (checked === null) return null
+    speech = checked
+  }
   const { status, version } = body
   const { state, missingModels } = body.ollama
   const { state: graphState, storageForm } = body.graph
@@ -173,6 +193,7 @@ function healthReply(body: unknown): HealthReply | null {
     ollama: { state, missingModels: [...missingModels] },
     graph: { state: graphState, storageForm },
     cloud,
+    speech,
   }
 }
 
@@ -190,6 +211,26 @@ export async function postQuestion(question: string, useCloud: boolean): Promise
   if ('error' in checked) return { kind: 'error', code: checked.error.code, message: checked.error.message }
   if (checked.status === 'ANSWERED') return { kind: 'answered', model: checked.model, answer: checked.answer }
   return { kind: 'refused', refusal: checked.refusal }
+}
+
+// A recording goes to the one route that takes audio, as WAV and nothing
+// else. The answer is the draft the owner reads in the field, or the failure
+// that stopped it: never a throw, and the blob is the caller's to drop once
+// the request is made.
+export async function postAudio(audio: Blob): Promise<TranscribeResult> {
+  const reply = await request('/api/transcriptions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'audio/wav' },
+    body: audio,
+  })
+  if (!('body' in reply)) return reply
+  const { body } = reply
+  if (isRecord(body) && isText(body.text)) return { kind: 'text', text: body.text }
+  if (isRecord(body) && isRecord(body.error)) {
+    const { code, message } = body.error
+    if (isText(code) && isText(message)) return { kind: 'error', code, message }
+  }
+  return UNREADABLE
 }
 
 export async function checkHealth(): Promise<HealthResult> {

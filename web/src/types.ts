@@ -73,6 +73,16 @@ export interface ReadyCloud {
   host: string
 }
 
+export type SpeechState = 'OFF' | 'NOT_READY' | 'READY'
+
+// Speech as health reports it: set up or not, and the language in force.
+// language is null while the model detects. The field is missing from the
+// reply of an older server, which the page reads as no microphone.
+export interface SpeechHealth {
+  state: SpeechState
+  language: string | null
+}
+
 interface HealthBody {
   version: string
   ollama: { state: OllamaState; missingModels: string[] }
@@ -80,6 +90,7 @@ interface HealthBody {
   graph: { state: GraphState; storageForm: string | null }
   // Reported as it is, and never part of what decides status.
   cloud: CloudHealth
+  speech?: SpeechHealth
 }
 
 // GET /api/health, always 200. DEGRADED when Ollama is not REACHABLE or the
@@ -110,5 +121,8 @@ export type AskResult =
   | { kind: 'answered'; model: ModelInfo; answer: AnswerBody }
   | { kind: 'refused'; refusal: Refusal }
   | Failure
+
+// What a transcription resolves to: the draft, or the failure that stopped it.
+export type TranscribeResult = { kind: 'text'; text: string } | Failure
 
 export type HealthResult = { kind: 'health'; health: HealthReply } | Failure

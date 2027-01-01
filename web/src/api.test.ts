@@ -1,10 +1,13 @@
-import { checkHealth, postQuestion } from './api'
+import { checkHealth, postAudio, postQuestion } from './api'
 import { TOKEN_KEY } from './session'
 
 const QUESTION = 'When did Anna move to Lisbon?'
 const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
 const LOCAL = { kind: 'local', name: 'deepseek-r1:7b' }
 const CLOUD = { kind: 'cloud', name: 'cloud-model' }
+// Speech as health reports it, each way it can be.
+const SPEECH_OFF = { state: 'OFF', language: null }
+const SPEECH_READY = { state: 'READY', language: 'de' }
 // The cloud as health reports it, each way it can be.
 const CLOUD_OFF = { state: 'OFF', model: null, host: null, missing: [] }
 const CLOUD_NOT_READY = { state: 'NOT_READY', model: 'cloud-model', host: 'cloud.example', missing: ['key'] }
@@ -15,7 +18,11 @@ const HEALTH = {
   ollama: { state: 'REACHABLE', missingModels: [] },
   graph: { state: 'READY', storageForm: 'file' },
   cloud: CLOUD_OFF,
+  speech: SPEECH_OFF,
 }
+// A recording the page sends, as the route takes it.
+const A_WAV = new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46])], { type: 'audio/wav' })
+const TRANSCRIBED = { text: 'a spoken question' }
 const UNAUTHORIZED = {
   error: { code: 'UNAUTHORIZED', message: 'The request carries no valid caller token.' },
 }
@@ -227,6 +234,76 @@ describe('postQuestion', () => {
   })
 })
 
+describe('postAudio', () => {
+  test('a reply with a text string comes back as the draft it is', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(TRANSCRIBED))
+
+    await expect(postAudio(A_WAV)).resolves.toEqual({ kind: 'text', text: 'a spoken question' })
+  })
+
+  test('an error envelope comes back as its code and its message', async () => {
+    fetchMock.mockResolvedValue(
+      jsonResponse({ error: { code: 'SPEECH_FAILED', message: 'Speech recognition failed. The server log says why.' } }, 503),
+    )
+
+    await expect(postAudio(A_WAV)).resolves.toEqual({
+      kind: 'error',
+      code: 'SPEECH_FAILED',
+      message: 'Speech recognition failed. The server log says why.',
+    })
+  })
+
+  test.each([
+    ['a reply whose text is not text', { text: 7 }],
+    ['a reply that names nothing', {}],
+    ['an envelope whose code is not text', { error: { code: 7, message: 'No.' } }],
+    ['an envelope that names no code', { error: { message: 'No.' } }],
+    ['HTML from a proxy', '<html>Bad gateway</html>'],
+    ['an empty body', ''],
+    ['JSON that is not an object', '[]'],
+    ['nothing', null],
+  ])('a reply that is %s comes back as an unreadable reply', async (_case, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body, 502))
+
+    await expect(postAudio(A_WAV)).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  test('sends the blob as WAV to the transcriptions endpoint, once', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(TRANSCRIBED))
+
+    await postAudio(A_WAV)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [path, init] = fetchMock.mock.calls[0]
+    expect(path).toBe('/api/transcriptions')
+    expect(init).toMatchObject({
+      method: 'POST',
+      headers: { 'Content-Type': 'audio/wav' },
+    })
+    expect(init?.body).toBe(A_WAV)
+  })
+
+  test('a request that cannot reach the backend comes back as a network failure', async () => {
+    fetchMock.mockRejectedValue(new TypeError('Failed to fetch'))
+
+    await expect(postAudio(A_WAV)).resolves.toEqual({ kind: 'network' })
+  })
+
+  test('gives up on a reply that has not come after 150 seconds', async () => {
+    vi.useFakeTimers()
+    fetchMock.mockImplementation(
+      (_path, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+        }),
+    )
+
+    const pending = postAudio(A_WAV)
+    await vi.advanceTimersByTimeAsync(150_000)
+    await expect(pending).resolves.toEqual({ kind: 'timeout' })
+  })
+})
+
 describe('checkHealth', () => {
   test('a healthy reply comes back as the health it reports', async () => {
     fetchMock.mockResolvedValue(
@@ -236,6 +313,7 @@ describe('checkHealth', () => {
         ollama: { state: 'REACHABLE', missingModels: [] },
         graph: { state: 'READY', storageForm: 'file' },
         cloud: CLOUD_OFF,
+        speech: SPEECH_OFF,
       }),
     )
 
@@ -247,6 +325,7 @@ describe('checkHealth', () => {
         ollama: { state: 'REACHABLE', missingModels: [] },
         graph: { state: 'READY', storageForm: 'file' },
         cloud: CLOUD_OFF,
+        speech: SPEECH_OFF,
       },
     })
     const [path, init] = fetchMock.mock.calls[0]
@@ -262,6 +341,7 @@ describe('checkHealth', () => {
         ollama: { state: 'MISSING_MODELS', missingModels: ['deepseek-r1:7b'] },
         graph: { state: 'READY', storageForm: 'file' },
         cloud: CLOUD_OFF,
+        speech: SPEECH_READY,
       }),
     )
 
@@ -273,8 +353,16 @@ describe('checkHealth', () => {
         ollama: { state: 'MISSING_MODELS', missingModels: ['deepseek-r1:7b'] },
         graph: { state: 'READY', storageForm: 'file' },
         cloud: CLOUD_OFF,
+        speech: SPEECH_READY,
       },
     })
+  })
+
+  test('a reply from an older server without speech comes back read, with none', async () => {
+    const withoutSpeech = { ...HEALTH, speech: undefined }
+    fetchMock.mockResolvedValue(jsonResponse(withoutSpeech))
+
+    await expect(checkHealth()).resolves.toEqual({ kind: 'health', health: { ...HEALTH, speech: undefined } })
   })
 
   test('a reply with a status the page does not know comes back as an unreadable reply', async () => {
@@ -347,6 +435,7 @@ describe('the token the page holds', () => {
   test.each([
     ['the health check', () => checkHealth()],
     ['a question', () => postQuestion(QUESTION, false)],
+    ['a recording', () => postAudio(A_WAV)],
   ] as const)(
     'a reply to %s with the code UNAUTHORIZED comes back as that error and removes the stored token',
     async (_case, request) => {
@@ -366,6 +455,7 @@ describe('the token the page holds', () => {
   test.each([
     ['the health check', () => checkHealth()],
     ['a question', () => postQuestion(QUESTION, false)],
+    ['a recording', () => postAudio(A_WAV)],
   ] as const)(
     'a reply to %s with the code UNAUTHORIZED and no text for a message comes back as the error, with no message',
     async (_case, request) => {
@@ -449,6 +539,32 @@ describe('the model that answered, and the cloud', () => {
 
     expect(reply.kind === 'health' && reply.health.cloud).toEqual(cloud)
     expect(reply).toEqual({ kind: 'health', health: { ...HEALTH, cloud } })
+  })
+
+  test.each([
+    ['whose speech is not an object', { ...HEALTH, speech: 'OFF' }],
+    [
+      'whose speech has a state the page does not know',
+      { ...HEALTH, speech: { state: 'PENDING', language: null } },
+    ],
+    ['whose speech has a language that is not text or null', { ...HEALTH, speech: { state: 'OFF', language: 7 } }],
+    ['whose speech names no state', { ...HEALTH, speech: { language: null } }],
+  ])('a health reply %s comes back as an unreadable reply', async (_case, body) => {
+    fetchMock.mockResolvedValue(jsonResponse(body))
+
+    await expect(checkHealth()).resolves.toEqual({ kind: 'unreadable' })
+  })
+
+  test.each([
+    ['off', SPEECH_OFF],
+    ['ready in German', SPEECH_READY],
+  ])('a health reply comes back with speech %s, as it reports it', async (_case, speech) => {
+    fetchMock.mockResolvedValue(jsonResponse({ ...HEALTH, speech }))
+
+    const reply = await checkHealth()
+
+    expect(reply.kind === 'health' && reply.health.speech).toEqual(speech)
+    expect(reply).toEqual({ kind: 'health', health: { ...HEALTH, speech } })
   })
 
   test('a ticked box is sent as useCloud true', async () => {
