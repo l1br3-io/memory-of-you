@@ -43,6 +43,14 @@ def read_file(path: Path, kind: str, settings: IngestSettings) -> FileText:
         from memory_of_you.files import pdf_file
 
         return pdf_file.read_pdf(path.read_bytes(), settings)
+    if kind == "docx":
+        from memory_of_you.files import word_file
+
+        return word_file.read_word(path.read_bytes(), settings)
+    if kind == "pptx":
+        from memory_of_you.files import slides_file
+
+        return slides_file.read_slides(path.read_bytes(), settings)
     raise Skipped("unknown kind")
 
 
