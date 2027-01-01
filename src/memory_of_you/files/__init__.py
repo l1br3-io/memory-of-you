@@ -22,9 +22,17 @@ SKIPPED_REASONS = (
     "no text",
 )
 
+# The suffix names the kind (decision 3), in any case of letter.
+TEXT_SUFFIXES = (".txt", ".md", ".markdown", ".rst", ".org", ".adoc", ".tex")
+PDF_SUFFIXES = (".pdf",)
+KINDS = {"text": TEXT_SUFFIXES, "pdf": PDF_SUFFIXES}
+
 __all__ = [
+    "KINDS",
+    "PDF_SUFFIXES",
     "READER_VERSION",
     "SKIPPED_REASONS",
+    "TEXT_SUFFIXES",
     "Characters",
     "FileText",
     "Skipped",

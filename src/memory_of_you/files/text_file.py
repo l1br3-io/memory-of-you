@@ -35,10 +35,20 @@ class Skipped(Exception):
 
 
 def read_file(path: Path, kind: str, settings: IngestSettings) -> FileText:
-    """One file of a named kind, read whole or not at all: its text, with every character accounted for. Whatever stops it raises `Skipped`, outside the block that caught a library's error, so no name, no text and no exception travel with it."""
-    if kind != _TEXT_KIND:
-        raise Skipped("unknown kind")
-    text = _decode(path.read_bytes(), settings.files_encoding)
+    """One file of a named kind, read whole or not at all: its text, with every character accounted for. Whatever stops it raises `Skipped`, outside the block that caught a library's error, so no name, no text and no exception travel with it. The bytes are read once, here."""
+    if kind == _TEXT_KIND:
+        return _read_text(path.read_bytes(), settings)
+    if kind == "pdf":
+        # Imported here, so a server that never reads a file never loads pypdf.
+        from memory_of_you.files import pdf_file
+
+        return pdf_file.read_pdf(path.read_bytes(), settings)
+    raise Skipped("unknown kind")
+
+
+def _read_text(data: bytes, settings: IngestSettings) -> FileText:
+    """A text file's bytes as a `FileText`; `undecodable` when no codec names them, `too large` past the cap of characters."""
+    text = _decode(data, settings.files_encoding)
     # Raised outside any except block, so nothing of the failure travels with it.
     if text is None:
         raise Skipped("undecodable")
