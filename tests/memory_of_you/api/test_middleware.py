@@ -13,12 +13,15 @@ from tests.memory_of_you.api.conftest import (
     PAGE,
     QUESTION,
     TOO_LARGE,
+    WAV,
     ScriptedEngine,
     envelope,
 )
 from tests.memory_of_you.api.test_answers import A_GRAPH_ERROR, AN_ANSWER
 from tests.memory_of_you.api.test_bind import ADDRESSES, NOT_ADDRESSES
 from tests.memory_of_you.api.test_logging import logged, written_by_the_app
+from tests.memory_of_you.fakes.speech import FakeFactory, FakeRecognizer
+from tests.memory_of_you.speech.fixtures import wav_bytes
 
 REFUSED_HOST = {
     "error": {
@@ -34,7 +37,7 @@ SECURITY_HEADERS = {
     "x-content-type-options": "nosniff",
     "x-frame-options": "DENY",
     "referrer-policy": "strict-origin-when-cross-origin",
-    "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    "permissions-policy": "camera=(), microphone=(self), geolocation=()",
 }
 
 
@@ -515,6 +518,129 @@ def test_under_the_wildcard_bind_with_a_build_present_the_page_follows_the_host(
     assert by_name.status_code == 400
     assert by_name.json() == REFUSED_HOST
     assert PAGE not in by_name.text
+
+
+# ---- The limit of the path ----
+
+
+A_WAV = wav_bytes(frames=b"\x01\x00\x02\x00")
+
+
+def named_files(api):
+    """Three model files beside the test's data directory, and the settings that name them."""
+    models = api.data_dir / "models"
+    models.mkdir(exist_ok=True)
+    encoder = models / "base-encoder.int8.onnx"
+    decoder = models / "base-decoder.int8.onnx"
+    tokens = models / "base-tokens.txt"
+    for path in (encoder, decoder, tokens):
+        path.write_bytes(b"")
+    return api.settings(
+        speech_encoder=encoder, speech_decoder=decoder, speech_tokens=tokens
+    )
+
+
+def test_the_audio_route_takes_the_door_at_its_own_limit_and_the_rest_at_theirs(api):
+    with api.serving() as client:
+        audio = client.post(
+            "/api/transcriptions", content=b"x" * (3 * 1024 * 1024), headers=WAV
+        )
+        answers = client.post(
+            "/api/answers", content=b"x" * (3 * 1024 * 1024), headers=JSON
+        )
+
+    assert audio.status_code == 413
+    assert audio.json() == TOO_LARGE
+    assert answers.status_code == 413
+    assert answers.json() == TOO_LARGE
+
+
+def test_a_size_between_the_two_limits_passes_the_door_on_the_audio_route_only(api):
+    with api.serving() as client:
+        audio = client.post(
+            "/api/transcriptions", content=b"x" * (1024 * 1024), headers=WAV
+        )
+        answers = client.post(
+            "/api/answers", content=b"x" * (1024 * 1024), headers=JSON
+        )
+        health = client.request("get", "/api/health", content=b"x" * (1024 * 1024))
+        unknown = client.post("/api/nope", content=b"x" * (1024 * 1024), headers=WAV)
+
+    # The route answered, so the door let the body in: speech is off here,
+    # and the route says so before it reads a sample.
+    assert envelope(audio) == {
+        "code": "SPEECH_NOT_CONFIGURED",
+        "message": "Speech recognition is not set up. The server log says what is missing.",
+    }
+    for refused in (answers, health, unknown):
+        assert refused.status_code == 413
+        assert refused.json() == TOO_LARGE
+
+
+def test_a_slash_on_the_audio_route_keeps_the_limit_of_every_other_path(api):
+    with api.serving() as client:
+        response = client.post(
+            "/api/transcriptions/", content=b"x" * (BODY_LIMIT + 1), headers=WAV
+        )
+
+    assert response.status_code == 413  # refused at the door at 64 KiB
+    assert response.json() == TOO_LARGE
+
+
+def test_the_audio_route_keeps_its_own_limit_read_from_the_settings(api):
+    with api.serving(api.settings(speech_max_bytes=100)) as client:
+        at_the_door = client.post(
+            "/api/transcriptions", content=b"x" * 101, headers=WAV
+        )
+        streamed = client.post(
+            "/api/transcriptions", content=iter([b"x" * 101]), headers=WAV
+        )
+        answers = client.post("/api/answers", content=b"x" * 101, headers=JSON)
+
+    assert at_the_door.status_code == 413  # at the door
+    assert at_the_door.json() == TOO_LARGE
+    assert streamed.status_code == 413  # from the route's count
+    assert streamed.json() == TOO_LARGE
+    assert (
+        envelope(answers)["code"] == "VALIDATION_ERROR"
+    )  # /api/answers keeps its own limit, read whole
+
+
+def test_a_refusal_at_the_door_on_the_audio_route_is_one_line_of_the_request_log(
+    api, caplog
+):
+    with (
+        caplog.at_level(logging.INFO, logger="memory_of_you.api.middleware"),
+        api.serving() as client,
+    ):
+        response = client.post(
+            "/api/transcriptions", content=b"x" * (3 * 1024 * 1024), headers=WAV
+        )
+
+    assert response.status_code == 413
+    (line,) = logged(caplog)
+    assert line["method"] == "POST"
+    assert line["path"] == "/api/transcriptions"
+    assert line["status"] == "413"
+
+
+def test_the_audio_route_answers_with_the_security_headers_whatever_the_status(api):
+    api.recognizer = FakeFactory(FakeRecognizer())
+    ready = named_files(api)
+
+    with api.serving(ready) as client:
+        taken = client.post("/api/transcriptions", content=A_WAV, headers=WAV)
+        refused_type = client.post(
+            "/api/transcriptions", content=A_WAV, headers={"content-type": "text/plain"}
+        )
+        broken = client.post("/api/transcriptions", content=b"junk", headers=WAV)
+    with api.serving() as client:
+        off = client.post("/api/transcriptions", content=A_WAV, headers=WAV)
+
+    carrying(taken, 200)
+    carrying(refused_type, 415)
+    carrying(broken, 422)
+    carrying(off, 503)
 
 
 # ---- The two functions of the host check ----

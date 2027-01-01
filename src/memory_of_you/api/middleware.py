@@ -22,6 +22,9 @@ LOGGER = logging.getLogger(__name__)
 API = "/api"
 # The one address under `/api` that needs no token, and for POST alone.
 TOKEN_PATH = "/api/token"
+# The one address whose body may be larger than the rest: the WAV the page
+# heard, cut by its own limit at the door as everywhere else.
+TRANSCRIPTIONS_PATH = "/api/transcriptions"
 # The two challenges of the door's 401: of a request that carried nothing the
 # door could use, and of one whose credentials are not the token.
 CHALLENGE = "Bearer"
@@ -39,7 +42,7 @@ SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"strict-origin-when-cross-origin"),
-    (b"permissions-policy", b"camera=(), microphone=(), geolocation=()"),
+    (b"permissions-policy", b"camera=(), microphone=(self), geolocation=()"),
 )
 
 
@@ -183,12 +186,22 @@ class Hardening:
         holder: TokenHolder,
         *,
         any_address: bool = False,
+        path_limits: dict[str, int] | None = None,
     ) -> None:
         self.app = app
         self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
         self.max_body_bytes = max_body_bytes
         self.holder = holder
         self.any_address = any_address
+        self.path_limits = dict(path_limits or {})
+
+    def limit_of(self, path: str) -> int:
+        """The limit the door compares a declared size with: the path's own, when it was built with one for it, and the one limit everywhere else.
+
+        The path is matched whole: a slash on it is another path, and keeps
+        the limit of every other one.
+        """
+        return self.path_limits.get(path, self.max_body_bytes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -211,7 +224,7 @@ class Hardening:
             refused = refused_at_the_door(
                 scope,
                 self.allowed_hosts,
-                self.max_body_bytes,
+                self.limit_of(scope["path"]),
                 self.holder.token,
                 self.any_address,
             )

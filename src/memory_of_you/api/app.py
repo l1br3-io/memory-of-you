@@ -33,7 +33,11 @@ from memory_of_you.api.errors import (
     speech_error,
 )
 from memory_of_you.api.frontend import BUILD_COMMAND, mount_built_page
-from memory_of_you.api.middleware import CHALLENGE, Hardening
+from memory_of_you.api.middleware import (
+    CHALLENGE,
+    TRANSCRIPTIONS_PATH,
+    Hardening,
+)
 from memory_of_you.api.schemas import (
     Answered,
     AnswerRequest,
@@ -273,12 +277,17 @@ def create_app(
     # boundary leaves with the security headers and gets its log line. It
     # reads the token off `running`, which the lifespan fills at start-up.
     # The bind decides what `Host` the door admits, from the settings alone.
+    # The limit of the path: the audio route is cut at the speech settings'
+    # own limit at the door, as the rest are at the body's. Both come from
+    # the settings, and on every route the route's own count is the same
+    # number the door declared.
     app.add_middleware(
         Hardening,
         allowed_hosts=settings.allowed_hosts,
         max_body_bytes=settings.max_body_bytes,
         holder=running,
         any_address=settings.any_address,
+        path_limits={TRANSCRIPTIONS_PATH: settings.speech_max_bytes},
     )
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
     # Built here, so that `create_app` keeps its signature. It is on the app's
