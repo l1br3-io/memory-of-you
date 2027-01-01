@@ -8,6 +8,8 @@ import array
 from collections.abc import Sequence
 
 from memory_of_you.media.decode import SAMPLE_RATE
+from memory_of_you.media.text import tidy
+from memory_of_you.speech.settings import SpeechHealth
 
 
 class FakeDecoder:
@@ -53,7 +55,8 @@ class FakeDescriber:
         self.images.append((image, mime_type))
         if self.error is not None:
             raise self.error
-        return self.description
+        # The real describer returns the answer tidied to 600 characters.
+        return tidy(self.description, 600)
 
 
 def made_once(recognizer):
@@ -75,3 +78,24 @@ def never_made(error: Exception):
         raise error
 
     return make
+
+
+class FakeVoiceReader:
+    """The voice reader a test scripts: one answer of state, texts per note in order or a raise, and every ask recorded."""
+
+    def __init__(self, health: str = "READY", texts: Sequence[str] = ()) -> None:
+        self._health = health
+        self.texts = list(texts)
+        self.state_calls = 0
+        self.asked: list[tuple[bytes, int | None]] = []
+
+    def state(self) -> SpeechHealth:
+        self.state_calls += 1
+        return SpeechHealth(self._health, None, ())
+
+    async def transcribe(self, data: bytes, *, seconds: int | None = None) -> str:
+        self.asked.append((data, seconds))
+        at = len(self.asked) - 1
+        # The real reader returns the transcript tidied; the fake gives back
+        # the same thing a caller would hold.
+        return tidy(self.texts[at]) if at < len(self.texts) else ""

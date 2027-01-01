@@ -47,13 +47,21 @@ class MediaCache:
         try:
             if read_only:
                 connection = sqlite3.connect(
-                    path.as_uri() + "?mode=ro", uri=True, timeout=LOCK_WAIT_SECONDS
+                    path.as_uri() + "?mode=ro",
+                    uri=True,
+                    timeout=LOCK_WAIT_SECONDS,
+                    # One read at a time, on whichever thread the step runs it.
+                    check_same_thread=False,
                 )
                 # The probe is the open: SQLite refuses a file that is no
                 # database and a hot journal at the first read, not at the connect.
                 connection.execute("SELECT COUNT(*) FROM texts").fetchone()
             else:
-                connection = sqlite3.connect(path, timeout=LOCK_WAIT_SECONDS)
+                connection = sqlite3.connect(
+                    path,
+                    timeout=LOCK_WAIT_SECONDS,
+                    check_same_thread=False,
+                )
                 # The rollback mode is SQLite's own; WAL is never set (decision 10).
                 # This first write rolls back whatever a killed run left hot.
                 connection.execute(SCHEMA)
