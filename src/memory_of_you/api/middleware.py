@@ -35,8 +35,9 @@ SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
         b"content-security-policy",
         (
             b"default-src 'self'; script-src 'self'; style-src 'self'; "
-            b"img-src 'self' data:; connect-src 'self'; base-uri 'self'; "
-            b"form-action 'self'; frame-ancestors 'none'"
+            b"img-src 'self' data:; media-src 'self' blob:; "
+            b"connect-src 'self'; base-uri 'self'; form-action 'self'; "
+            b"frame-ancestors 'none'"
         ),
     ),
     (b"x-content-type-options", b"nosniff"),

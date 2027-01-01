@@ -313,3 +313,50 @@ def test_health_names_no_path_of_a_voice(api):
 
     assert "secret.onnx" not in response.text
     assert "secret" not in response.text
+
+
+# ---- The policy carries the Blob URLs the page plays from ----
+
+
+@pytest.mark.parametrize(
+    "ask",
+    [
+        lambda client: client.post("/api/speech", json={"text": "the answer"}),
+        lambda client: client.post(
+            "/api/speech",
+            content=b"not json at all",
+            headers={"content-type": "text/plain"},
+        ),
+        lambda client: client.post("/api/speech", json={"text": "   "}),
+        lambda client: client.post("/api/speech", json={"text": None}),
+    ],
+    ids=["a 200", "a 415", "a 422", "a 503"],
+)
+def test_the_audio_route_s_answers_carry_the_media_policy(api, ask):
+    api.synthesizer = FakeSynthesizer(
+        health=TtsHealth("READY", ()),
+        audio=AN_AUDIO,
+        error=TtsError("TTS_FAILED", "the words", "EMPTY"),
+    )
+
+    with api.serving() as client:
+        response = ask(client)
+
+    assert response.headers["content-security-policy"] == (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; "
+        "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+
+def test_the_page_s_carry_the_media_policy_too(api):
+    api.build_the_page()
+
+    with api.serving() as client:
+        page = client.get("/")
+
+    assert "media-src 'self' blob:" in page.headers["content-security-policy"]
+    assert (
+        page.headers["permissions-policy"]
+        == "camera=(), microphone=(self), geolocation=()"
+    )
