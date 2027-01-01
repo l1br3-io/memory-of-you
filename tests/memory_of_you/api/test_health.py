@@ -205,6 +205,14 @@ def test_the_api_settings_default_to_the_contract():
     assert settings.speech_language == ""
     assert settings.speech_threads == 4
     assert settings.speech_max_bytes == 2 * 1024 * 1024
+    assert settings.tts_model is None
+    assert settings.tts_tokens is None
+    assert settings.tts_lexicon is None
+    assert settings.tts_rule_fsts is None
+    assert settings.tts_speaker == 0
+    assert settings.tts_threads == 4
+    assert settings.tts_max_chars == 1000
+    assert settings.tts_timeout_seconds == 60.0
 
 
 def test_the_speech_settings_come_from_their_environment_variables(monkeypatch):
