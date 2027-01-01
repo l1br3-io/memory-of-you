@@ -194,6 +194,49 @@ def test_the_api_settings_default_to_the_contract():
     assert settings.allowed_hosts == ("127.0.0.1", "localhost", "::1")
     assert settings.max_body_bytes == 64 * 1024
     assert settings.serve_host == "127.0.0.1"
+    assert settings.speech_encoder is None
+    assert settings.speech_decoder is None
+    assert settings.speech_tokens is None
+    assert settings.speech_language == ""
+    assert settings.speech_threads == 4
+    assert settings.speech_max_bytes == 2 * 1024 * 1024
+
+
+def test_the_speech_settings_come_from_their_environment_variables(monkeypatch):
+    monkeypatch.setenv("MOY_SPEECH_ENCODER", "/models/encoder.int8.onnx")
+    monkeypatch.setenv("MOY_SPEECH_DECODER", "/models/decoder.int8.onnx")
+    monkeypatch.setenv("MOY_SPEECH_TOKENS", "/models/tokens.txt")
+    monkeypatch.setenv("MOY_SPEECH_LANGUAGE", "de")
+    monkeypatch.setenv("MOY_SPEECH_THREADS", "2")
+    monkeypatch.setenv("MOY_SPEECH_MAX_BYTES", "1048576")
+
+    settings = ApiSettings()
+
+    assert settings.speech_encoder == Path("/models/encoder.int8.onnx")
+    assert settings.speech_decoder == Path("/models/decoder.int8.onnx")
+    assert settings.speech_tokens == Path("/models/tokens.txt")
+    assert settings.speech_language == "de"
+    assert settings.speech_threads == 2
+    assert settings.speech_max_bytes == 1_048_576
+
+
+@pytest.mark.parametrize(
+    "variable, field",
+    [
+        ("MOY_SPEECH_THREADS", "speech_threads"),
+        ("MOY_SPEECH_MAX_BYTES", "speech_max_bytes"),
+    ],
+    ids=["threads", "max bytes"],
+)
+def test_a_speech_setting_that_cannot_work_fails_naming_its_field(
+    monkeypatch, variable, field
+):
+    monkeypatch.setenv(variable, "0")
+
+    # Zero threads is no computation and a limit of zero would refuse every
+    # body; both would start as if nothing were wrong.
+    with pytest.raises(ValidationError, match=field):
+        ApiSettings()
 
 
 def test_allowed_hosts_come_from_the_environment(monkeypatch):
