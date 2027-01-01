@@ -11,6 +11,7 @@ from memory_of_you.graph import GraphHealth
 from memory_of_you.graph.cloud import CloudHealth
 from memory_of_you.ingest import KNOWN, label_of
 from memory_of_you.ollama import OllamaStatus
+from memory_of_you.speech import SpeechHealth, SpeechState
 
 
 class Wire(BaseModel):
@@ -161,12 +162,26 @@ class CloudState(Wire):
     missing: list[str]  # some of base_url, model, key, in that order
 
 
+class SpeechReport(Wire):
+    """Speech as health reports it: set up or not, and the language in force. No path is named."""
+
+    state: SpeechState
+    language: str | None  # None while the model detects
+
+
 class HealthResponse(Wire):
     status: Literal["OK", "DEGRADED"]
     version: str
     ollama: OllamaHealth
     graph: GraphState
     cloud: CloudState  # reported, and never part of what decides `status`
+    speech: SpeechReport  # reported, and never part of what decides `status`
+
+
+class Transcribed(Wire):
+    """A transcription: model output checked, for the field and nothing more."""
+
+    text: str
 
 
 def ollama_health(status: OllamaStatus) -> OllamaHealth:
@@ -197,3 +212,8 @@ def cloud_state(health: CloudHealth) -> CloudState:
         host=health.host,
         missing=list(health.missing),
     )
+
+
+def speech_state(health: SpeechHealth) -> SpeechReport:
+    """The wire form of the speech health: the state and the language, and never a path."""
+    return SpeechReport(state=health.state, language=health.language)

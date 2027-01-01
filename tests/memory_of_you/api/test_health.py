@@ -31,6 +31,8 @@ BOTH_MODELS = ["deepseek-r1:7b", "nomic-embed-text"]
 APP_LOGGER = "memory_of_you.api.app"
 # What health says of a server with no cloud setting.
 CLOUD_OFF = {"state": "OFF", "model": None, "host": None, "missing": []}
+# What health says of speech on a server with no model setting.
+SPEECH_OFF = {"state": "OFF", "language": None}
 
 
 def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
@@ -44,6 +46,7 @@ def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
         "ollama": {"state": "REACHABLE", "missingModels": []},
         "graph": {"state": "READY", "storageForm": "file"},
         "cloud": CLOUD_OFF,
+        "speech": SPEECH_OFF,
     }
 
 
@@ -84,6 +87,7 @@ def test_health_is_degraded_and_names_every_model_when_ollama_does_not_answer(
         "ollama": {"state": "UNREACHABLE", "missingModels": BOTH_MODELS},
         "graph": {"state": "READY", "storageForm": "file"},
         "cloud": CLOUD_OFF,
+        "speech": SPEECH_OFF,
     }
 
 
@@ -116,6 +120,7 @@ def test_health_is_degraded_when_the_graph_failed_to_open_and_the_server_starts(
         "ollama": {"state": "REACHABLE", "missingModels": []},
         "graph": {"state": "UNAVAILABLE", "storageForm": None},
         "cloud": CLOUD_OFF,
+        "speech": SPEECH_OFF,
     }
 
 
@@ -335,7 +340,13 @@ def test_just_serve_imports_an_app_built_by_the_factory():
     # An included router is one entry in `app.routes` in FastAPI 0.168, so the
     # paths are read through its own iterator.
     paths = [context.path for context in iter_route_contexts(app.routes)]
-    assert paths == ["/api/health", "/api/answers", "/api/tickets", "/api/token"]
+    assert paths == [
+        "/api/health",
+        "/api/answers",
+        "/api/tickets",
+        "/api/token",
+        "/api/transcriptions",
+    ]
 
 
 # ---- The assumption under the host check's tests ----
@@ -408,6 +419,47 @@ def test_health_tells_no_secret(api, monkeypatch, shell):
         if not shell
         else {"state": "READY", "model": MODEL, "host": HOST, "missing": []}
     )
+
+
+# ---- Speech ----
+
+
+def named_files(api):
+    """Three model files beside the test's data directory, and the settings that name them."""
+    models = api.data_dir / "models"
+    models.mkdir(exist_ok=True)
+    encoder = models / "base-encoder.int8.onnx"
+    decoder = models / "base-decoder.int8.onnx"
+    tokens = models / "base-tokens.txt"
+    for path in (encoder, decoder, tokens):
+        path.write_bytes(b"")
+    return api.settings(
+        speech_encoder=encoder, speech_decoder=decoder, speech_tokens=tokens
+    )
+
+
+def test_health_says_speech_is_ready_when_the_three_files_are_there_and_status_does_not_move(
+    api,
+):
+    settings = named_files(api)
+
+    with api.serving(settings) as client:
+        response = client.get("/api/health")
+
+    body = response.json()
+    assert body["speech"] == {"state": "READY", "language": None}
+    assert body["status"] == "OK"  # READY says files, not a load
+    assert "models" not in response.text  # and no path is named
+
+
+def test_health_says_which_language_a_setting_fixes(api):
+    settings = named_files(api)
+    settings = settings.model_copy(update={"speech_language": "de"})
+
+    with api.serving(settings) as client:
+        response = client.get("/api/health")
+
+    assert response.json()["speech"] == {"state": "READY", "language": "de"}
 
 
 def test_with_no_completer_given_the_app_builds_one_that_is_off_and_reads_no_key(

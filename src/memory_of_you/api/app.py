@@ -21,6 +21,8 @@ from memory_of_you.api.errors import (
     GRAPH_UNAVAILABLE_MESSAGE,
     INVALID_TICKET_MESSAGE,
     UNSUPPORTED_MEDIA_TYPE_MESSAGE,
+    VALIDATION_ERROR_MESSAGE,
+    WAV_ONLY_MESSAGE,
     ApiError,
     ErrorBoundary,
     cloud_failure,
@@ -28,6 +30,7 @@ from memory_of_you.api.errors import (
     raised_by_framework,
     raised_by_us,
     sorted_by_ollama,
+    speech_error,
 )
 from memory_of_you.api.frontend import BUILD_COMMAND, mount_built_page
 from memory_of_you.api.middleware import CHALLENGE, Hardening
@@ -40,11 +43,13 @@ from memory_of_you.api.schemas import (
     TicketIssued,
     TokenGranted,
     TokenRequest,
+    Transcribed,
     answered,
     cloud_state,
     graph_state,
     ollama_health,
     refused,
+    speech_state,
 )
 from memory_of_you.api.settings import ANY_ADDRESS, ApiSettings
 from memory_of_you.api.tickets import TicketStore
@@ -64,6 +69,8 @@ from memory_of_you.graph.cloud import CloudHealth, CloudSettings
 from memory_of_you.guard import prepare_process
 from memory_of_you.ollama import OllamaStatus, check_ollama
 from memory_of_you.settings import AppSettings, ensure_data_dir
+from memory_of_you.speech import RecognizerFactory, SpeechError, Transcriber, whisper
+from memory_of_you.speech.audio import BadWav
 
 LOGGER = logging.getLogger(__name__)
 
@@ -170,6 +177,19 @@ def json_only(request: Request) -> None:
         raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", UNSUPPORTED_MEDIA_TYPE_MESSAGE)
 
 
+def wav_only(request: Request) -> None:
+    """Refuse a body that was not sent as WAV audio, before the route runs.
+
+    The one exception to the rule that every body is JSON, and as protected
+    as that rule makes the others: by the fetch standard a page on another
+    origin sends neither `audio/wav` nor the caller token unchecked, and the
+    server answers no CORS header.
+    """
+    media_type = request.headers.get("content-type", "").split(";")[0]
+    if media_type.strip().lower() != "audio/wav":
+        raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", WAV_ONLY_MESSAGE)
+
+
 def no_store(response: Response) -> None:
     """Tell the browser to keep no copy of what an API route answered: an answer is the owner's history."""
     response.headers["Cache-Control"] = "no-store"
@@ -182,17 +202,21 @@ def create_app(
     engine: Engine = answer,
     check_ollama: Check = check_ollama,
     cloud: CloudCompleter | None = None,
+    recognizer: RecognizerFactory = whisper,
 ) -> FastAPI:
-    """Build the app on `settings`, with the graph opener, the engine, the Ollama check and the cloud completer a caller brings or the real ones.
+    """Build the app on `settings`, with the graph opener, the engine, the Ollama check, the cloud completer and the recognizer factory a caller brings or the real ones.
 
     The completer left out is the real one on the process's settings: off
     until its two settings and a key file are in place. Building it reads no
-    key file and looks up no name.
+    key file and looks up no name. The transcriber is built here and loads
+    nothing: its recognizer is built on the first transcription, in a
+    thread, from the three files the speech settings name.
     """
     if settings is None:
         settings = ApiSettings()
     if cloud is None:
         cloud = CloudCompleter(CloudSettings(data_dir=settings.data_dir))
+    transcriber = Transcriber(settings, make=recognizer)
     running = _Running()
     # Read by the lifespan at start-up, after the app is built and the page
     # is looked for, at the end of this function.
@@ -275,6 +299,7 @@ def create_app(
             ollama=ollama,
             graph=graph,
             cloud=cloud_state(cloud.state()),
+            speech=speech_state(transcriber.state()),
         )
 
     # The route counts the bytes it reads, so a body that declares no size, or
@@ -326,6 +351,25 @@ def create_app(
             # without a start-up, and it should be heard of.
             raise RuntimeError("the caller token was not read at start-up")
         return TokenGranted(token=token)
+
+    # The one route that takes audio, as WAV and nothing else, at the limit
+    # of the speech settings. It reads the body itself, so the count of the
+    # route holds for a body no model of the framework parses. Its failures
+    # are mapped, and neither the container nor a word of the transcript is
+    # ever logged.
+    @api.post("/transcriptions", max_body_size=settings.speech_max_bytes)
+    async def transcriptions(
+        request: Request, _media_type: None = Depends(wav_only)
+    ) -> Transcribed:
+        """Read the WAV the page heard, transcribe it on this machine, and hand the text back as a draft."""
+        body = await request.body()
+        try:
+            text = await transcriber.transcribe(body)
+        except BadWav:
+            raise ApiError(422, "VALIDATION_ERROR", VALIDATION_ERROR_MESSAGE) from None
+        except SpeechError as error:
+            raise speech_error(error) from None
+        return Transcribed(text=text)
 
     app.include_router(api)
     page_served = mount_built_page(app, settings.web_dist)

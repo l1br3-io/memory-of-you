@@ -11,6 +11,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from memory_of_you.api.schemas import ErrorBody, ErrorEnvelope
 from memory_of_you.graph import CloudError
 from memory_of_you.ollama import OllamaStatus
+from memory_of_you.speech.transcriber import SpeechError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,6 +26,11 @@ INVALID_HOST_MESSAGE = "This server answers only on its own address."
 UNAUTHORIZED_MESSAGE = "The request carries no valid caller token."
 INVALID_TICKET_MESSAGE = "The ticket is not valid."
 INTERNAL_ERROR_MESSAGE = "The server failed while handling the request."
+WAV_ONLY_MESSAGE = "Send the request as WAV audio."
+SPEECH_NOT_CONFIGURED_MESSAGE = (
+    "Speech recognition is not set up. The server log says what is missing."
+)
+SPEECH_FAILED_MESSAGE = "Speech recognition failed. The server log says why."
 
 
 class ApiError(Exception):
@@ -73,6 +79,16 @@ def sorted_by_ollama(status: OllamaStatus) -> ApiError:
 def cloud_failure(error: CloudError) -> ApiError:
     """A cloud failure as its own 503: the code and the message of the cloud's table, and neither the cause nor anything the provider said."""
     return ApiError(503, error.code, error.message)
+
+
+def speech_error(error: SpeechError) -> ApiError:
+    """A transcription that cannot run or failed, as its own 503: the code of the failure and the fixed message that says the log has the why, and neither the cause nor anything of the audio or the text."""
+    message = (
+        SPEECH_NOT_CONFIGURED_MESSAGE
+        if error.code == "SPEECH_NOT_CONFIGURED"
+        else SPEECH_FAILED_MESSAGE
+    )
+    return ApiError(503, error.code, message)
 
 
 async def raised_by_framework(request: Request, error: HTTPException) -> JSONResponse:

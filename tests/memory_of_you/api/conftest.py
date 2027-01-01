@@ -29,6 +29,7 @@ QUESTION = {
     "question": "When did Anna move to Lisbon?"
 }  # a request the endpoint accepts
 JSON = {"content-type": "application/json"}
+WAV = {"content-type": "audio/wav"}  # the one type the transcription route takes
 BODY_LIMIT = 64 * 1024  # the default of `max_body_bytes`
 TOO_LARGE = {
     "error": {"code": "PAYLOAD_TOO_LARGE", "message": "The request is too large."}
@@ -154,6 +155,11 @@ async def no_engine(question: str, graph: Graph, settings: ApiSettings) -> Answe
     raise AssertionError("the engine was called")
 
 
+def no_recognizer(settings) -> object:
+    """The recognizer factory of an app no test of this area calls: a call fails that test, as `no_engine`'s does."""
+    raise AssertionError("the recognizer was built")
+
+
 class ScriptedEngine:
     """The engine as a test scripts it: records each question and the graph it was handed, then returns `outcome` or raises it.
 
@@ -199,6 +205,7 @@ class Api:
         self.opener = GraphOpener(self.events)
         self.ollama = FakeOllama()
         self.engine = no_engine  # a test sets its own before `serving`
+        self.recognizer = no_recognizer  # a test sets its own before `serving`
         self.cloud: CloudCompleter | None = None  # left out, the app builds one
         self.clock = Clock()  # what every app built here tells its tickets the time by
 
@@ -252,6 +259,7 @@ class Api:
             engine=self.engine,
             check_ollama=self.ollama.check,
             cloud=self.cloud,
+            recognizer=self.recognizer,
         )
         app.state.tickets.clock = self.clock
         return app
