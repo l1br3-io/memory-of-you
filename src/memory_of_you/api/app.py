@@ -46,7 +46,7 @@ from memory_of_you.api.schemas import (
     ollama_health,
     refused,
 )
-from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.settings import ANY_ADDRESS, ApiSettings
 from memory_of_you.api.tickets import TicketStore
 from memory_of_you.api.token import ensure_token
 from memory_of_you.ask import Answer, AskSettings, AskTimeout, answer
@@ -206,6 +206,14 @@ def create_app(
         start here, before the graph opens: the server does not serve.
         """
         prepare_process(settings)
+        if settings.any_address:
+            # Said at every start under the wildcard bind, before anything of
+            # the data directory is touched: nothing encrypts what travels to
+            # the devices. A fixed text, naming no setting and no address.
+            LOGGER.warning(
+                "api.startup serve=%s: other devices reach this server, unencrypted",
+                ANY_ADDRESS,
+            )
         ensure_data_dir(settings)
         running.token = ensure_token(settings.data_dir)
         if settings.web_dist is not None and not page_served:
