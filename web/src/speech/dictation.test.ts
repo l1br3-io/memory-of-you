@@ -23,11 +23,13 @@ const fetchMock = vi.fn<typeof fetch>()
 
 class FakeRecorder implements Recorder {
   stopped = 0
+  readonly recording: Blob
+  readonly error: unknown
 
-  constructor(
-    readonly recording: Blob = A_WAV,
-    readonly error: unknown = null,
-  ) {}
+  constructor(recording: Blob = A_WAV, error: unknown = null) {
+    this.recording = recording
+    this.error = error
+  }
 
   stop(): Promise<Blob> {
     this.stopped += 1
