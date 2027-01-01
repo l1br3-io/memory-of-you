@@ -9,6 +9,7 @@ from memory_of_you.telegram_export.model import (
     ChatKind,
     Export,
     ExportError,
+    Media,
     Message,
     MessageKind,
 )
@@ -145,7 +146,44 @@ def _message(
         edited_at=_moment(raw.get("edited_unixtime")),
         forwarded_from=string_of(raw, "forwarded_from"),
         media_type=string_of(raw, "media_type"),
+        media=_media(raw),
     )
+
+
+def _media(raw: dict[str, object]) -> Media | None:
+    """What a media key says, carried and never opened (SPEC-telegram-media.md, Task 2): the file's facts under `file`, the photo's under `photo`, and `None` when neither key is there. A sentence the exporter wrote in a key's place is kept as written, and a width and a height are read only together."""
+    if "file" in raw:
+        width, height = _both_dimensions(raw)
+        return Media(
+            key="file",
+            path=string_of(raw, "file") or "",
+            name=string_of(raw, "file_name"),
+            mime_type=string_of(raw, "mime_type"),
+            size=_integer_or_none(raw, "file_size"),
+            duration=_integer_or_none(raw, "duration_seconds"),
+            width=width,
+            height=height,
+        )
+    if "photo" in raw:
+        width, height = _both_dimensions(raw)
+        return Media(
+            key="photo",
+            path=string_of(raw, "photo") or "",
+            name=None,
+            mime_type=None,
+            size=_integer_or_none(raw, "photo_file_size"),
+            duration=None,
+            width=width,
+            height=height,
+        )
+    return None
+
+
+def _both_dimensions(raw: dict[str, object]) -> tuple[int | None, int | None]:
+    """The width and the height when the export wrote both; anything short of both leaves both out, as the exporter writes them together or not at all."""
+    width = _integer_or_none(raw, "width")
+    height = _integer_or_none(raw, "height")
+    return (width, height) if width is not None and height is not None else (None, None)
 
 
 def _text(raw: dict[str, object], kind: MessageKind) -> str:

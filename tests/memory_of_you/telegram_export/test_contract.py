@@ -1,12 +1,13 @@
 """The promises the module makes to the rest of the project: every entry is counted, nothing personal reaches a log, and only the contract's names leave."""
 
+import dataclasses
 import logging
 from collections import Counter
 from types import ModuleType
 from typing import Any
 
 import memory_of_you.telegram_export
-from memory_of_you.telegram_export import Export, MessageKind, load_export
+from memory_of_you.telegram_export import Export, Message, MessageKind, load_export
 from tests.memory_of_you.telegram_export import fixtures
 
 # The names of the contract in SPEC-telegram-export.md; a change here is a change to that.
@@ -263,3 +264,10 @@ def test_the_package_hands_out_the_contract_and_nothing_else():
         else:
             home = getattr(value, "__module__", None) or type(value).__module__
         assert home.startswith("memory_of_you"), (name, home)
+
+
+def test_a_message_has_thirteen_fields_with_media_last():
+    fields = [field.name for field in dataclasses.fields(Message)]
+
+    assert len(fields) == 13
+    assert fields[-1] == "media"

@@ -42,6 +42,30 @@ class Conversation(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class Media:
+    """What a message's media key said, carried and never opened: the parser reads the key's facts alone (SPEC-telegram-media.md, Task 2).
+
+    `path` is a relative path, or the exporter's sentence for a file the
+    export does not hold; `included` tells the two apart. Every other fact
+    is what the export wrote, absent key and all.
+    """
+
+    key: str  # "file" or "photo": the key the export wrote it under
+    path: str  # what the key said: a relative path, or the exporter's sentence
+    name: str | None  # a document's file_name, as the export wrote it
+    mime_type: str | None
+    size: int | None  # file_size, or photo_file_size for a photo
+    duration: int | None  # seconds, from duration_seconds
+    width: int | None
+    height: int | None
+
+    @property
+    def included(self) -> bool:
+        """False when the export wrote a sentence, not a path: a sentence begins with `(` and a path with a folder the exporter names."""
+        return not self.path.startswith("(")
+
+
+@dataclass(frozen=True, slots=True)
 class Chat:
     id: int  # bare peer id from the export
     name: str | None  # null or absent in the export becomes None
@@ -62,6 +86,7 @@ class Message:
     edited_at: datetime | None
     forwarded_from: str | None
     media_type: str | None
+    media: Media | None = None  # what a media key said; None without one
 
 
 class ExportError(Exception):
