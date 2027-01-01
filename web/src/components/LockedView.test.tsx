@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react'
 import globalCss from '../styles/global.css?raw'
 import { LockedView } from './LockedView'
 
-const SENTENCE = 'This page opens with just open.'
+const SENTENCE = 'This page opens with just open, or with the address that just link prints.'
 
 test('the sentence is in the document as text, and nothing else is', () => {
   const { container } = render(<LockedView />)
