@@ -142,6 +142,7 @@ def plan(name: str, chat_id: int) -> EpisodePlan:
         first_id=1,
         last_id=1,
         message_count=1,
+        message_ids=(1,),
         body="body",
         body_hash="hash",
         reference_time=datetime(2024, 3, 5, tzinfo=UTC),

@@ -2,13 +2,15 @@
 
 import hashlib
 import sqlite3
+import uuid
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
 from memory_of_you.ingest import IngestSettings, open_journal
-from memory_of_you.ingest.episodes import plan_chat
-from memory_of_you.telegram_export import load_export
+from memory_of_you.ingest.episodes import EPISODE_NAMESPACE, EpisodePlan, plan_chat
+from memory_of_you.telegram_export import Chat, ChatKind, load_export
 from tests.memory_of_you.telegram_export import fixtures
 
 FINGERPRINT = "48213:1709628000000000000:1:1"
@@ -57,9 +59,7 @@ def version_one_journal(journal_file: Path) -> sqlite3.Connection:
     """A journal of the literal version-one schema, with `schema_version` `"1"` in `meta` and one done row."""
     connection = sqlite3.connect(journal_file)
     connection.executescript(VERSION_ONE_SCHEMA)
-    connection.execute(
-        "INSERT INTO meta (key, value) VALUES ('schema_version', '1')"
-    )
+    connection.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '1')")
     connection.execute(
         "INSERT INTO episodes (uuid, chat_id, name, start_ordinal, first_id,"
         " last_id, message_count, body_hash, status, updated_at)"
@@ -166,3 +166,64 @@ def test_a_closed_journal_reads_read_only_and_is_left_as_it_was(tmp_path):
     with pytest.raises(sqlite3.OperationalError):
         sqlite3.connect(absent.as_uri() + "?mode=ro", uri=True)
     assert not absent.exists()
+
+
+# ---- Premise 3 rides on `test_telegram_digest.py`, which passes unedited. ----
+
+
+# ---- The plan says which messages it holds ----
+
+
+def minute_apart(count: int) -> list:
+    """`count` message entries a minute apart, ids 1 to `count`."""
+    return [
+        fixtures.message(number, str(1709628000 + 60 * number), "Anna", "user7")
+        for number in range(1, count + 1)
+    ]
+
+
+def loaded(tmp_path: Path, count: int) -> tuple[Sequence, IngestSettings]:
+    """The messages of a synthetic export's one chat, in the stream the parser hands out, with the settings that cut two messages an episode."""
+    export_dir = tmp_path / "export"
+    fixtures.write_document(
+        export_dir,
+        fixtures.whole_account_export(
+            [fixtures.chat(123, "Work", "private_supergroup", minute_apart(count))],
+            user_id=6013,
+        ),
+    )
+    export = load_export(export_dir)
+    (chat,) = export.chats
+    return export.messages(chat.id), IngestSettings(episode_max_messages=2)
+
+
+def planned(
+    chat: Chat, messages: Sequence, settings: IngestSettings, start: int | None = None
+) -> list[EpisodePlan]:
+    """The chat planned whole, or from `start` when one is given."""
+    if start is None:
+        return plan_chat(chat, messages, settings)
+    return plan_chat(chat, messages, settings, start=start)
+
+
+def test_every_plan_holds_the_ids_of_its_own_messages_in_order(tmp_path):
+    chat = Chat(id=123, name="Work", kind=ChatKind.PRIVATE_SUPERGROUP)
+    messages, settings = loaded(tmp_path, 5)
+
+    plans = planned(chat, messages, settings)
+
+    assert [plan.message_ids for plan in plans] == [(1, 2), (3, 4), (5,)]
+    for plan in plans:
+        assert plan.message_count == len(plan.message_ids)
+
+
+def test_a_plan_made_with_start_counts_its_ordinals_names_and_uuids_from_it(tmp_path):
+    chat = Chat(id=123, name="Work", kind=ChatKind.PRIVATE_SUPERGROUP)
+    messages, settings = loaded(tmp_path, 3)
+
+    plans = planned(chat, messages, settings, start=7)
+
+    assert [plan.start_ordinal for plan in plans] == [7, 9]
+    assert [plan.name for plan in plans] == ["telegram:123#7:1-2", "telegram:123#9:3-3"]
+    for plan in plans:
+        assert plan.uuid == str(uuid.uuid5(EPISODE_NAMESPACE, plan.name))
