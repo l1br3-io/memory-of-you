@@ -48,12 +48,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if arguments.dry_run:
             report = asyncio.run(
-                run_ingest(arguments.folder, settings, dry_run=True, source=source)
+                run_ingest(
+                    arguments.folder,
+                    settings,
+                    dry_run=True,
+                    source=source,
+                    catch_up=arguments.catch_up,
+                )
             )
         else:
             _pre_flight(settings)
             report = asyncio.run(
-                _real_run(arguments.folder, settings, arguments.retry_failed, source)
+                _real_run(
+                    arguments.folder,
+                    settings,
+                    arguments.retry_failed,
+                    source,
+                    arguments.catch_up,
+                )
             )
     except (ExportError, MoyError) as error:
         return _refuse(error.message, error.hint)
@@ -124,21 +136,35 @@ def _parse(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="send the failed episodes again, with their attempt counts reset",
     )
+    parser.add_argument(
+        "--catch-up",
+        action="store_true",
+        help="add what the folder holds and the graph does not",
+    )
     return parser.parse_args(argv)
 
 
 async def _real_run(
-    folder: Path, settings: IngestSettings, retry_failed: bool, source: Source
+    folder: Path,
+    settings: IngestSettings,
+    retry_failed: bool,
+    source: Source,
+    catch_up: bool = False,
 ) -> IngestReport:
     """A real run: the graph is opened for it and closed after it."""
     async with open_graph(settings) as graph:
         return await run_ingest(
-            folder, settings, graph=graph, retry_failed=retry_failed, source=source
+            folder,
+            settings,
+            graph=graph,
+            retry_failed=retry_failed,
+            source=source,
+            catch_up=catch_up,
         )
 
 
 def _report(report: IngestReport) -> str:
-    """What a run prints: one row per chat with its id, kind and counts, then whether every message arrived."""
+    """What a run prints: one row per chat with its id, kind and counts, then what a catch-up adds, then whether every message arrived. Ids and counts alone: never a name or a text."""
     lines = [ROW.format("Chat", "Kind", "Messages", "Episodes", "Done", "Failed")]
     for chat in report.chats:
         lines.append(
@@ -152,6 +178,14 @@ def _report(report: IngestReport) -> str:
             )
         )
     messages = sum(chat.parsed_messages for chat in report.chats)
+    if report.was_catch_up:
+        episodes = sum(chat.episodes for chat in report.chats)
+        catch_up = f"Catch-up: {messages} new messages in {episodes} episodes"
+        if report.no_longer_in_export:
+            catch_up += (
+                f"; {report.no_longer_in_export} of them no longer in this export"
+            )
+        lines.append(catch_up + f"; {report.already_ingested} already in the graph")
     if report.was_dry_run:
         episodes = sum(chat.episodes for chat in report.chats)
         lines.append(
@@ -163,6 +197,6 @@ def _report(report: IngestReport) -> str:
         )
     else:
         lines.append(
-            f"Reconciled: no, {report.ingested_messages()} of {messages} messages"
+            f"Reconciled: no, {report.ingested_messages()} of {report.export_messages} messages"
         )
     return "\n".join(lines)
