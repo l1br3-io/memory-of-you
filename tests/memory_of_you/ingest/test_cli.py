@@ -189,7 +189,8 @@ def test_a_journal_of_another_export_exits_2(tmp_path, capsys, pre_flight):
         "moy-ingest: The journal belongs to another export",
         (
             f"Hint: Remove {tmp_path / 'data' / 'ingest.db'} and"
-            f" {tmp_path / 'data' / 'graph.rl'} to start over"
+            f" {tmp_path / 'data' / 'graph.rl'} to start over, or run again with"
+            " --catch-up to add what this export holds that is new"
         ),
     ]
 

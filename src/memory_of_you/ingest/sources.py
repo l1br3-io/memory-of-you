@@ -24,15 +24,21 @@ class Conversation(Protocol):
     kind: object
 
 
+def telegram_instance(export_dir: Path, export: Export) -> str | None:
+    """The account that made a Telegram export: the owner's id prefixed the way Telegram writes its senders, or `None` when the export does not say. The id is never printed."""
+    return None if export.owner_id is None else f"user{export.owner_id}"
+
+
 @dataclass(frozen=True, slots=True)
 class Source:
-    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a folder read into the canonical stream, and what ties a journal to one folder."""
+    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a folder read into the canonical stream, what ties a journal to one folder, and the account that made an export, or that it has none."""
 
     id: str
     label: str
     title: str
     read: Callable[[Path], Export]
     fingerprint: Callable[[Path, Export], str]
+    instance: Callable[[Path, Export], str | None] | None = None
 
     def __post_init__(self) -> None:
         # A source is the project's own code, so a bad one is refused as it is built.
@@ -54,7 +60,12 @@ class Source:
 
 
 TELEGRAM = Source(
-    TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, load_export, export_fingerprint
+    TELEGRAM_ID,
+    "Telegram",
+    TELEGRAM_TITLE,
+    load_export,
+    export_fingerprint,
+    instance=telegram_instance,
 )
 # What the command line accepts. After this module it holds Telegram alone.
 KNOWN: tuple[Source, ...] = (TELEGRAM,)

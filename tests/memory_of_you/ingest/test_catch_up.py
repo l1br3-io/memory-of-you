@@ -13,7 +13,9 @@ import pytest
 from memory_of_you.ingest import IngestError, IngestSettings, open_journal
 from memory_of_you.ingest.episodes import EPISODE_NAMESPACE, EpisodePlan, plan_chat
 from memory_of_you.ingest.journal import Journal, read_journal
+from memory_of_you.ingest.sources import TELEGRAM, telegram_instance
 from memory_of_you.telegram_export import Chat, ChatKind, load_export
+from tests.memory_of_you.fakes.source import SAMPLE
 from tests.memory_of_you.telegram_export import fixtures
 
 FINGERPRINT = "48213:1709628000000000000:1:1"
@@ -341,7 +343,7 @@ def test_the_ids_are_stored_as_json_text_and_read_back_found_equal_in_order(tmp_
     ]
     export = export_of(tmp_path, chats)
     settings = IngestSettings(data_dir=tmp_path)
-    with open_journal(settings, FINGERPRINT) as journal:
+    with open_journal(settings, FINGERPRINT, "telegram", instance="user7") as journal:
         plans = [
             plan
             for chat in export.chats
@@ -360,7 +362,7 @@ def test_the_ids_are_stored_as_json_text_and_read_back_found_equal_in_order(tmp_
     }
     assert held[123] == [-1000000000, 0]
     assert held[-100] == list(range(1, 21))
-    with read_journal(settings) as journal:
+    with read_journal(settings, instance="user7") as journal:
         assert journal.covered_ids() == {
             123: {-1000000000: 1, 0: 1},
             -100: {n: 1 for n in range(1, 21)},
@@ -377,14 +379,14 @@ def test_the_coverage_counts_a_repeated_id_twice_and_done_rows_only(tmp_path):
         tmp_path, [fixtures.chat(123, "Work", "private_supergroup", entries)]
     )
     settings = IngestSettings(data_dir=tmp_path)
-    with open_journal(settings, FINGERPRINT) as journal:
+    with open_journal(settings, FINGERPRINT, "telegram", instance="user7") as journal:
         (plan,) = plan_chat(export.chats[0], export.messages(123), settings)
         journal.record_episodes([plan])
         journal.mark_done(plan.uuid)
         pending = row_plan(9)
         journal.record_episodes([pending])
 
-    with read_journal(settings) as journal:
+    with read_journal(settings, instance="user7") as journal:
         assert journal.covered_ids() == {123: {5: 2, 6: 1}}
 
 
@@ -508,16 +510,16 @@ def test_read_journal_names_no_journal_when_none_is_there(tmp_path):
 
 def test_read_journal_opens_a_journal_read_only_and_refuses_a_write(tmp_path):
     settings = IngestSettings(data_dir=tmp_path)
-    with open_journal(settings, FINGERPRINT) as journal:
+    with open_journal(settings, FINGERPRINT, "telegram", instance="user7") as journal:
         journal.record_episodes([row_plan(1)])
 
-    with read_journal(settings) as journal:
+    with read_journal(settings, instance="user7") as journal:
         assert journal.states() == {"uuid-1": ("pending", 0)}
         with pytest.raises(IngestError) as refused:
             journal.record_episodes([row_plan(2)])
 
     assert refused.value.code == "JOURNAL_UNAVAILABLE"
-    with read_journal(settings) as journal:
+    with read_journal(settings, instance="user7") as journal:
         assert journal.states() == {"uuid-1": ("pending", 0)}
 
 
@@ -540,3 +542,200 @@ def test_read_journal_refuses_another_source_and_other_limits(tmp_path):
             )
         )
     assert refused.value.code == "LIMITS_CHANGED"
+
+
+# ---- The journal pins the account, and a catch-up opens it ----
+
+
+def meta(journal_file: Path) -> dict[str, str]:
+    """The journal's `meta` rows, as a second connection reads them."""
+    return {
+        key: value for key, value in rows(journal_file, "SELECT key, value FROM meta")
+    }
+
+
+def open_done_journal(settings: IngestSettings, fingerprint: str) -> None:
+    """A journal of one done episode and one failed one, written by an open with the instance row."""
+    with open_journal(settings, fingerprint, "telegram", instance="user7") as journal:
+        journal.record_episodes([row_plan(1), row_plan(2)])
+        journal.mark_done("uuid-1")
+        journal.mark_failed("uuid-2", "GRAPH_WRITE_FAILED")
+
+
+def test_telegram_s_instance_is_the_owner_s_id_and_none_without_it(tmp_path):
+    export = export_of(
+        tmp_path, [fixtures.chat(123, "Work", "private_supergroup", minute_apart(1))]
+    )
+    assert telegram_instance(tmp_path / "export", export) == "user6013"
+    assert TELEGRAM.instance is telegram_instance
+
+    plain = tmp_path / "plain"
+    fixtures.write_document(
+        plain,
+        fixtures.whole_account_export(
+            [fixtures.chat(123, "Work", "private_supergroup", minute_apart(1))]
+        ),
+    )
+    assert telegram_instance(plain, load_export(plain)) is None
+    assert SAMPLE.instance is None
+
+
+def test_a_plain_run_writes_the_instance_once_and_never_compares_it(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    with open_journal(settings, FINGERPRINT, "telegram", instance="user7"):
+        pass
+    assert meta(tmp_path / "ingest.db")["source_instance"] == "user7"
+
+    # Another open with another value is not compared: the row is written once.
+    with open_journal(settings, FINGERPRINT, "telegram", instance="user8") as journal:
+        journal.record_episodes([row_plan(3)])
+    assert meta(tmp_path / "ingest.db")["source_instance"] == "user7"
+
+    # An export that says no account writes no row.
+    without = IngestSettings(data_dir=tmp_path, journal_path=tmp_path / "two.db")
+    with open_journal(without, FINGERPRINT, "telegram", instance=None):
+        pass
+    assert "source_instance" not in meta(tmp_path / "two.db")
+
+
+def test_a_catch_up_takes_the_new_fingerprint_and_forgets_the_undone_rows(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    open_done_journal(settings, FINGERPRINT)
+
+    with open_journal(settings, "later", "telegram", instance="user7", catch_up=True):
+        pass
+
+    journal_file = tmp_path / "ingest.db"
+    assert meta(journal_file)["export_fingerprint"] == "later"
+    assert rows(journal_file, "SELECT uuid, status FROM episodes") == [
+        ("uuid-1", "done")
+    ]
+
+
+def test_a_catch_up_refuses_an_export_that_says_no_account_before_any_journal(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings, FINGERPRINT, "telegram", catch_up=True)
+
+    assert refused.value.code == "INSTANCE_CHANGED"
+    assert refused.value.message == "This export does not say which account made it"
+    assert refused.value.hint == "Export again with personal information selected"
+    assert not (tmp_path / "ingest.db").exists()
+
+
+def test_a_catch_up_refuses_a_journal_that_says_no_account(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    with open_journal(settings, FINGERPRINT, "telegram", instance=None) as journal:
+        journal.record_episodes([row_plan(1)])
+    before = rows(tmp_path / "ingest.db", "SELECT * FROM episodes")
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings, FINGERPRINT, "telegram", instance="user7", catch_up=True)
+
+    assert refused.value.code == "INSTANCE_CHANGED"
+    assert refused.value.message == (
+        "The journal does not say which account it was made from"
+    )
+    assert refused.value.hint == (
+        f"Remove {settings.journal_file} and {settings.graph_file} to start over"
+    )
+    assert rows(tmp_path / "ingest.db", "SELECT * FROM episodes") == before
+
+
+def test_a_catch_up_refuses_a_journal_of_another_account(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    open_done_journal(settings, FINGERPRINT)
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings, "later", "telegram", instance="user9", catch_up=True)
+
+    assert refused.value.code == "INSTANCE_CHANGED"
+    assert refused.value.message == "The journal belongs to another account"
+    assert refused.value.hint == (
+        f"Remove {settings.journal_file} and {settings.graph_file} to start over"
+    )
+    assert meta(tmp_path / "ingest.db")["export_fingerprint"] == FINGERPRINT
+
+
+def test_a_catch_up_refuses_a_journal_whose_done_rows_hold_no_ids(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    open_done_journal(settings, FINGERPRINT)
+    by_hand = sqlite3.connect(tmp_path / "ingest.db", isolation_level=None)
+    try:
+        by_hand.execute("UPDATE episodes SET message_ids = NULL WHERE uuid = 'uuid-1'")
+    finally:
+        by_hand.close()
+
+    with pytest.raises(IngestError) as refused:
+        open_journal(settings, FINGERPRINT, "telegram", instance="user7", catch_up=True)
+
+    assert refused.value.code == "CATCH_UP_UNSUPPORTED"
+    assert refused.value.message == (
+        "The journal was made before catch-up existed, so it cannot say which"
+        " messages it holds"
+    )
+    assert refused.value.hint == (
+        "Run the export it belongs to again without --catch-up to give its rows"
+        " their ids; to start over instead, remove"
+        f" {settings.journal_file} and {settings.graph_file}"
+    )
+
+
+def test_read_journal_makes_the_catch_up_checks(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    open_done_journal(settings, FINGERPRINT)
+
+    with read_journal(settings, instance="user7") as journal:
+        assert journal.states() == {"uuid-1": ("done", 0), "uuid-2": ("failed", 1)}
+
+    with pytest.raises(IngestError) as refused:
+        read_journal(settings, instance="user9")
+    assert refused.value.code == "INSTANCE_CHANGED"
+    assert refused.value.message == "The journal belongs to another account"
+
+    # A journal of an export that said no account holds no row, so no read can
+    # tell it from another account's.
+    without = IngestSettings(data_dir=tmp_path, journal_path=tmp_path / "two.db")
+    with open_journal(without, FINGERPRINT, "telegram", instance=None):
+        pass
+    with pytest.raises(IngestError) as refused:
+        read_journal(without, instance="user7")
+    assert refused.value.code == "INSTANCE_CHANGED"
+    assert refused.value.message == (
+        "The journal does not say which account it was made from"
+    )
+
+
+def test_read_journal_refuses_a_journal_whose_done_rows_hold_no_ids(tmp_path):
+    settings = IngestSettings(data_dir=tmp_path)
+    open_done_journal(settings, FINGERPRINT)
+    by_hand = sqlite3.connect(tmp_path / "ingest.db", isolation_level=None)
+    try:
+        by_hand.execute("UPDATE episodes SET message_ids = NULL WHERE uuid = 'uuid-1'")
+    finally:
+        by_hand.close()
+
+    with pytest.raises(IngestError) as refused:
+        read_journal(settings, instance="user7")
+
+    assert refused.value.code == "CATCH_UP_UNSUPPORTED"
+
+
+def test_read_journal_refuses_a_journal_that_was_never_migrated(tmp_path):
+    # The literal version-one schema, with the meta rows of a run that wrote the
+    # instance row: every done row is without ids, so the last check refuses it.
+    journal_file = tmp_path / "ingest.db"
+    connection = version_one_journal_with_its_meta(journal_file, FINGERPRINT)
+    connection.executemany(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        [("source_instance", "user7")],
+    )
+    connection.commit()
+    connection.close()
+    settings = IngestSettings(data_dir=tmp_path)
+
+    with pytest.raises(IngestError) as refused:
+        read_journal(settings, instance="user7")
+
+    assert refused.value.code == "CATCH_UP_UNSUPPORTED"

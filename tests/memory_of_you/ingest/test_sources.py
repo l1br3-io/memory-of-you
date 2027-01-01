@@ -32,7 +32,7 @@ from memory_of_you.ingest.journal import (
     SOURCE_KEY,
     export_fingerprint,
 )
-from memory_of_you.ingest.sources import SOURCE_ID
+from memory_of_you.ingest.sources import SOURCE_ID, telegram_instance
 from memory_of_you.telegram_export import Chat, ChatKind, load_export
 from tests.memory_of_you.fakes.source import (
     SAMPLE,
@@ -222,7 +222,12 @@ def test_telegram_is_the_source_this_build_knows_and_the_only_one():
     assert TELEGRAM_ID == "telegram"
     assert TELEGRAM_TITLE == "Telegram chat"
     assert TELEGRAM == Source(
-        TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, load_export, export_fingerprint
+        TELEGRAM_ID,
+        "Telegram",
+        TELEGRAM_TITLE,
+        load_export,
+        export_fingerprint,
+        instance=telegram_instance,
     )
     assert KNOWN == (TELEGRAM,)
 

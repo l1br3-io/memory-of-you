@@ -31,6 +31,9 @@ LIMITS_KEY = "episode_limits"
 # The source whose episodes the journal holds. One graph holds every source, so the
 # journal alone keeps them apart.
 SOURCE_KEY = "source"
+# The account that made the export the journal belongs to, written once by a run
+# of a source that says it. A catch-up compares it; a plain run never does.
+INSTANCE_KEY = "source_instance"
 
 # Marks a uuid `record_episodes` was asked about that no row holds, beside the
 # `None` a migrated row holds when it has no ids yet.
@@ -293,9 +296,21 @@ class Journal:
 
 
 def open_journal(
-    settings: IngestSettings, fingerprint: str, source: str = TELEGRAM_ID
+    settings: IngestSettings,
+    fingerprint: str,
+    source: str = TELEGRAM_ID,
+    *,
+    instance: str | None = None,
+    catch_up: bool = False,
 ) -> Journal:
-    """The journal of `source` for one export, at the file `journal_file_for` names: made on first use under the episode limits of that run. Another source's raises `SOURCE_CHANGED`, another export's `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`. A journal older than the source row is adopted: with no episode it takes this run's source, with one it is Telegram's."""
+    """The journal of `source` for one export, at the file `journal_file_for` names: made on first use under the episode limits of that run. Another source's raises `SOURCE_CHANGED`, another export's `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`. A journal older than the source row is adopted: with no episode it takes this run's source, with one it is Telegram's. The account `instance` names is written once and never compared by a plain run. A catch-up, asked with `catch_up=True`, refuses an export that says no account before anything is opened, and after the source and limits checks refuses a journal of another account `INSTANCE_CHANGED` and one whose done rows hold no ids `CATCH_UP_UNSUPPORTED`; it takes this run's fingerprint, and a fingerprint that moved leaves every row that is not done out first."""
+    if catch_up and instance is None:
+        # Before anything is opened: the export does not say which account made it.
+        raise IngestError(
+            "INSTANCE_CHANGED",
+            "This export does not say which account made it",
+            "Export again with personal information selected",
+        )
     from memory_of_you.ingest.sources import journal_file_for
 
     path = journal_file_for(settings, source)
@@ -320,28 +335,51 @@ def open_journal(
             # Made before the limits were pinned, so it cannot say which it was written under.
             failure = _other_limits(path, settings, source, None, limits)
         else:
+            rows = [
+                (SOURCE_KEY, source),
+                (FINGERPRINT_KEY, fingerprint),
+                ("schema_version", SCHEMA_VERSION),
+                (LIMITS_KEY, limits),
+            ]
+            if instance is not None and not catch_up:
+                # A plain run writes the account once; a catch-up compares the
+                # row and takes this run's fingerprint instead.
+                rows.append((INSTANCE_KEY, instance))
             with connection:
                 connection.executemany(
-                    "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-                    [
-                        (SOURCE_KEY, source),
-                        (FINGERPRINT_KEY, fingerprint),
-                        ("schema_version", SCHEMA_VERSION),
-                        (LIMITS_KEY, limits),
-                    ],
+                    "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", rows
                 )
             stored = _stored(connection, FINGERPRINT_KEY)
             stored_limits = _stored(connection, LIMITS_KEY)
     except (OSError, sqlite3.Error):
         failure = _unavailable(path)
-    if failure is None and stored != fingerprint:
-        failure = _changed(path, settings, source)
     if failure is None and stored_limits != limits:
         failure = _other_limits(path, settings, source, stored_limits, limits)
+    if failure is None and catch_up:
+        stored_instance = (
+            None if connection is None else _stored(connection, INSTANCE_KEY)
+        )
+        if stored_instance is None:
+            failure = _without_instance(settings)
+        elif stored_instance != instance:
+            failure = _other_instance(settings)
+    if failure is None and catch_up:
+        failure = _before_catch_up(connection, settings)
+    if failure is None and not catch_up and stored != fingerprint:
+        failure = _changed(path, settings, source)
     if failure is not None:
         if connection is not None:
             connection.close()
         raise failure
+    if catch_up and stored != fingerprint:
+        # The journal moves to this export; the rows that are not done go first,
+        # in the same transaction as the fingerprint.
+        with connection:
+            connection.execute("DELETE FROM episodes WHERE status != 'done'")
+            connection.execute(
+                "UPDATE meta SET value = ? WHERE key = 'export_fingerprint'",
+                (fingerprint,),
+            )
     return Journal(connection, path, settings)
 
 
@@ -361,8 +399,10 @@ def _migrate(connection: sqlite3.Connection) -> None:
         )
 
 
-def read_journal(settings: IngestSettings, source: str = TELEGRAM_ID) -> Journal | None:
-    """The journal of `source`, opened only to read: `None` when no journal file is there, else a `Journal` on a connection opened `mode=ro`. It makes the checks that read only — another source's raises `SOURCE_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened `JOURNAL_UNAVAILABLE`. A method that writes raises `JOURNAL_UNAVAILABLE` on it, since SQLite refuses the write."""
+def read_journal(
+    settings: IngestSettings, source: str = TELEGRAM_ID, *, instance: str | None = None
+) -> Journal | None:
+    """The journal of `source`, opened only to read: `None` when no journal file is there, else a `Journal` on a connection opened `mode=ro`. It makes the checks a catch-up's dry run makes — another source's raises `SOURCE_CHANGED`, one written under other limits `LIMITS_CHANGED`, one of another account or of no account `INSTANCE_CHANGED`, and one whose done rows hold no ids `CATCH_UP_UNSUPPORTED` — and one that cannot be opened `JOURNAL_UNAVAILABLE`. A method that writes raises `JOURNAL_UNAVAILABLE` on it, since SQLite refuses the write."""
     from memory_of_you.ingest.sources import journal_file_for
 
     path = journal_file_for(settings, source)
@@ -392,6 +432,14 @@ def read_journal(settings: IngestSettings, source: str = TELEGRAM_ID) -> Journal
                 failure = _other_limits(path, settings, source, stored_limits, limits)
     except sqlite3.Error as error:
         raise _unavailable(path) from error
+    if failure is None:
+        stored_instance = _stored(connection, INSTANCE_KEY)
+        if stored_instance is None:
+            failure = _without_instance(settings)
+        elif stored_instance != instance:
+            failure = _other_instance(settings)
+    if failure is None:
+        failure = _before_catch_up(connection, settings)
     if failure is not None:
         connection.close()
         raise failure
@@ -439,11 +487,68 @@ def _unavailable(path: Path) -> IngestError:
 
 
 def _changed(path: Path, settings: IngestSettings, source: str) -> IngestError:
-    """`EXPORT_CHANGED`: the journal was made from another export of this source."""
+    """`EXPORT_CHANGED`: the journal was made from another export of this source. A source with an instance names the catch-up, which adds what the newer export holds that is new; another source keeps what `sources` writes."""
+    if source == TELEGRAM_ID:
+        return IngestError(
+            "EXPORT_CHANGED",
+            "The journal belongs to another export",
+            f"Remove {settings.journal_file} and {settings.graph_file} to start"
+            " over, or run again with --catch-up to add what this export holds"
+            " that is new",
+        )
     return IngestError(
         "EXPORT_CHANGED",
         "The journal belongs to another export",
         _start_over(path, settings, source, "what changed"),
+    )
+
+
+def _without_instance(settings: IngestSettings) -> IngestError:
+    """`INSTANCE_CHANGED`: the journal holds no account row, so it cannot be told from another account's. No account id is named."""
+    return IngestError(
+        "INSTANCE_CHANGED",
+        "The journal does not say which account it was made from",
+        f"Remove {settings.journal_file} and {settings.graph_file} to start over",
+    )
+
+
+def _other_instance(settings: IngestSettings) -> IngestError:
+    """`INSTANCE_CHANGED`: the journal pins another account, which is never named."""
+    return IngestError(
+        "INSTANCE_CHANGED",
+        "The journal belongs to another account",
+        f"Remove {settings.journal_file} and {settings.graph_file} to start over",
+    )
+
+
+def _before_catch_up(
+    connection: sqlite3.Connection | None, settings: IngestSettings
+) -> IngestError | None:
+    """`CATCH_UP_UNSUPPORTED` when a done row holds no ids, which a journal that was never migrated holds for every done row; `None` when every done row holds its ids."""
+    if connection is None:
+        return None
+    column = connection.execute(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('episodes')"
+        " WHERE name = 'message_ids')"
+    ).fetchone()
+    if column[0]:
+        missing = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM episodes WHERE status = 'done'"
+            " AND message_ids IS NULL)"
+        ).fetchone()
+    else:
+        missing = connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM episodes WHERE status = 'done')"
+        ).fetchone()
+    if not missing[0]:
+        return None
+    return IngestError(
+        "CATCH_UP_UNSUPPORTED",
+        "The journal was made before catch-up existed, so it cannot say which"
+        " messages it holds",
+        f"Run the export it belongs to again without --catch-up to give its rows"
+        f" their ids; to start over instead, remove {settings.journal_file} and"
+        f" {settings.graph_file}",
     )
 
 
