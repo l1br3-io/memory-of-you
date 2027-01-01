@@ -361,6 +361,81 @@ def test_under_all_three_at_once_a_foreign_host_comes_first_then_the_token_then_
     assert api.engine.calls == []
 
 
+# ---- The order at the door under the wildcard bind ----
+
+WILDCARD = "0.0.0.0"
+BY_ADDRESS = {"host": "192.168.1.20:8000"}
+BY_NAME = {"host": "evil.example"}
+
+
+def test_under_the_wildcard_bind_a_name_is_refused_before_the_token_is_asked_and_an_address_after(
+    api,
+):
+    with api.serving(api.settings(serve_host=WILDCARD), without_token=True) as client:
+        by_name = client.get("/api/health", headers=BY_NAME)
+        by_address = client.get("/api/health", headers=BY_ADDRESS)
+
+    assert (
+        by_name.status_code == 400
+    )  # the host, and not 401: the token was never asked
+    assert envelope(by_name)["code"] == "INVALID_HOST"
+    refused(by_address, NO_CREDENTIALS)  # the host went in, and the token did not
+
+
+def test_under_the_wildcard_bind_a_body_sent_from_an_address_without_the_token_is_never_read(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving(api.settings(serve_host=WILDCARD), without_token=True) as client:
+        read = CountedBody(json.dumps(QUESTION).encode())
+        taken = client.post(
+            "/api/answers", content=read, headers=JSON | bearer(api) | BY_ADDRESS
+        )
+        unread = CountedBody(b"x" * (3 * 1024))
+        response = client.post(
+            "/api/answers", content=unread, headers=JSON | BY_ADDRESS
+        )
+
+    assert taken.status_code == 200
+    assert read.pulled == 1  # the count shows a body the route reads
+    refused(response, NO_CREDENTIALS)
+    assert unread.pulled == 0  # and one the door leaves closed
+    assert api.engine.calls == [QUESTION["question"]]
+
+
+def test_under_the_wildcard_bind_under_all_three_at_once_a_name_comes_first_then_the_token_then_the_size(
+    api,
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    over = b"x" * (BODY_LIMIT + 1)
+
+    with api.serving(api.settings(serve_host=WILDCARD), without_token=True) as client:
+        foreign = client.post("/api/answers", content=over, headers=JSON | BY_NAME)
+        no_token = client.post("/api/answers", content=over, headers=JSON | BY_ADDRESS)
+        counted = client.post(
+            "/api/answers", content=iter([over]), headers=JSON | BY_ADDRESS
+        )  # no size declared
+        too_large = client.post(
+            "/api/answers", content=over, headers=JSON | bearer(api) | BY_ADDRESS
+        )
+        foreign_with_token = client.post(
+            "/api/answers", content=over, headers=JSON | bearer(api) | BY_NAME
+        )
+
+    assert [
+        (response.status_code, envelope(response)["code"])
+        for response in (foreign, no_token, counted, too_large, foreign_with_token)
+    ] == [
+        (400, "INVALID_HOST"),
+        (401, "UNAUTHORIZED"),
+        (401, "UNAUTHORIZED"),  # before the route that counts the bytes
+        (413, "PAYLOAD_TOO_LARGE"),
+        (400, "INVALID_HOST"),
+    ]
+    assert api.engine.calls == []
+
+
 # ---- How the header is read ----
 
 

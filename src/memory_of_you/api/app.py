@@ -240,11 +240,13 @@ def create_app(
     # Added after the boundary, so that it wraps it: a 500 made by the
     # boundary leaves with the security headers and gets its log line. It
     # reads the token off `running`, which the lifespan fills at start-up.
+    # The bind decides what `Host` the door admits, from the settings alone.
     app.add_middleware(
         Hardening,
         allowed_hosts=settings.allowed_hosts,
         max_body_bytes=settings.max_body_bytes,
         holder=running,
+        any_address=settings.any_address,
     )
     api = APIRouter(prefix="/api", dependencies=[Depends(no_store)])
     # Built here, so that `create_app` keeps its signature. It is on the app's
