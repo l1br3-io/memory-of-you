@@ -62,7 +62,7 @@ FIRST = 1709628000  # 2024-03-05T06:40:00Z
 SAMPLES_JOURNAL = "ingest-sample.db"
 UNKNOWN = [
     "moy-ingest: Unknown source",
-    "Hint: The sources this build knows: telegram",
+    "Hint: The sources this build knows: telegram, files",
 ]
 
 
@@ -135,7 +135,7 @@ def real_run(folder: Path, settings: IngestSettings, graph, **options) -> Ingest
 
 def planned(folder: Path, settings: IngestSettings):
     """The episodes a run of the sample plans from `folder`, in thread order."""
-    export = read_sample(folder)
+    export = read_sample(folder, settings).export
     return [
         plan
         for chat in export.chats
@@ -205,7 +205,7 @@ def sample_known(monkeypatch):
 
 @pytest.mark.parametrize(
     "typed",
-    ["files", "TELEGRAM", "../x", "", "sample\n"],
+    ["sample", "TELEGRAM", "../x", "", "sample\n"],
     ids=["a-word", "a-capital", "a-path", "empty", "a-line-break"],
 )
 def test_a_source_this_build_does_not_know_exits_2_without_echoing_it(

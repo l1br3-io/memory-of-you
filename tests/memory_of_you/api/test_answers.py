@@ -200,15 +200,17 @@ def test_each_citation_carries_its_source_and_the_registrys_label_for_it(
 
 
 def test_a_source_the_registry_does_not_know_is_its_own_label(api):
+    # `files` is the registry's own since local-files; the unknown id is the
+    # synthetic source's, known only where a test makes it known.
     api.engine = ScriptedEngine(
-        Answer(False, "Rent was paid.", (replace(A_CITATION, source="files"),), None)
+        Answer(False, "Rent was paid.", (replace(A_CITATION, source="sample"),), None)
     )
 
     with api.serving() as client:
         response = client.post("/api/answers", json=QUESTION)
 
     (citation,) = response.json()["answer"]["citations"]
-    assert (citation["source"], citation["sourceLabel"]) == ("files", "files")
+    assert (citation["source"], citation["sourceLabel"]) == ("sample", "sample")
 
 
 @pytest.mark.parametrize("reason", list(RefusalReason))

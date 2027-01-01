@@ -6,7 +6,8 @@ from datetime import datetime
 from pathlib import Path
 
 from memory_of_you.errors import MoyError
-from memory_of_you.ingest.sources import Source
+from memory_of_you.ingest.settings import IngestSettings
+from memory_of_you.ingest.source import Account, Reading, Source
 from memory_of_you.telegram_export import Export, Message, MessageKind
 
 SAMPLE_FILE = "sample.json"
@@ -42,8 +43,8 @@ def write_sample(folder: Path, document: dict | None = None) -> Path:
     return path
 
 
-def read_sample(folder: Path) -> Export:
-    """The folder's `sample.json` as the canonical stream: each thread a conversation of kind `thread`, each line a message that is the owner's own."""
+def read_sample(folder: Path, settings: IngestSettings) -> Reading:
+    """The folder's `sample.json` as a reading: each thread a conversation of kind `thread`, each line a message that is the owner's own, and an empty account, since the sample places every line it parses."""
     try:
         document = json.loads((folder / SAMPLE_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -53,7 +54,7 @@ def read_sample(folder: Path) -> Export:
             "Point at a folder holding sample.json",
         ) from None
     threads = [Thread(int(raw["id"]), raw.get("name")) for raw in document["threads"]]
-    return Export(
+    export = Export(
         owner_id=1,
         chats=threads,
         _messages={
@@ -77,10 +78,12 @@ def read_sample(folder: Path) -> Export:
             for thread, raw in zip(threads, document["threads"], strict=True)
         },
     )
+    return Reading(export, Account(), ())
 
 
-def sample_fingerprint(folder: Path, export: Export) -> str:
+def sample_fingerprint(folder: Path, reading: Reading) -> str:
     """What ties a journal to one folder: the sample file's size and modification time, then the thread and line counts."""
+    export = reading.export
     stat = (folder / SAMPLE_FILE).stat()
     return f"{stat.st_size}:{stat.st_mtime_ns}:{len(export.chats)}:{export.message_count()}"
 
