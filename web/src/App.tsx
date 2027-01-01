@@ -73,6 +73,8 @@ export default function App() {
   // The cloud as the last read of health said it: ready, and then the form
   // shows its box, or nothing. Known only once the page is open.
   const [cloud, setCloud] = useState<ReadyCloud | null>(null)
+  // Whether the answer can be read aloud, from the same read of health.
+  const [ttsReady, setTtsReady] = useState(false)
   // Each submission takes a number. A reply is shown only while its number is
   // the latest, so a slow reply to an older question is ignored.
   const latest = useRef(0)
@@ -98,11 +100,15 @@ export default function App() {
   // box, there when the reply says the cloud is ready and not otherwise.
   function readHealth() {
     void checkHealth().then((health) => {
-      if (unauthorized(health)) setAccess('locked')
-      else {
-        setBanner(bannerOf(health))
-        setCloud(cloudOf(health))
-      }
+      if (unauthorized(health)) return setAccess('locked')
+      setBanner(bannerOf(health))
+      setCloud(cloudOf(health))
+      // The reading: its files are there, or they were and the last run
+      // failed, whose next press tries again; anything else leaves it out.
+      setTtsReady(
+        health.kind === 'health' &&
+          (health.health.tts?.state === 'READY' || health.health.tts?.state === 'FAILED'),
+      )
     })
   }
 
@@ -167,7 +173,13 @@ export default function App() {
           >
             {screen.state === 'asking' && <StatusBanner status={{ kind: 'pending' }} />}
             {screen.state === 'answered' && (
-              <AnswerView answer={screen.answer} model={screen.model} host={screen.host} />
+              <AnswerView
+                answer={screen.answer}
+                model={screen.model}
+                host={screen.host}
+                ttsReady={ttsReady}
+                onUnauthorized={() => setAccess('locked')}
+              />
             )}
             {screen.state === 'refused' && (
               <RefusalView

@@ -1,5 +1,7 @@
 import { useId } from 'react'
+import { useReadAloud } from '../tts/useReadAloud'
 import type { AnswerBody, Citation, ModelInfo } from '../types'
+import { ReadAloudButton } from './ReadAloudButton'
 
 // The server already cuts an excerpt here, and counts code points as Python
 // does. The page cuts the same way, so an excerpt rich in emoji is not cut
@@ -17,6 +19,12 @@ interface AnswerViewProps {
   // The cloud's host as the page knew it when the question was asked, shown
   // by an answer the reply says the cloud gave. Null when none is known.
   host: string | null
+  // Whether the reading's files are there, as the last read of health said.
+  // False hides the button.
+  ttsReady: boolean
+  // A reply of UNAUTHORIZED to a reading has shown the token worth nothing,
+  // and the page is to lock.
+  onUnauthorized: () => void
 }
 
 function cut(excerpt: string): string {
@@ -59,12 +67,22 @@ function Source({ citation }: { citation: Citation }) {
   )
 }
 
-export function AnswerView({ answer, model, host }: AnswerViewProps) {
+export function AnswerView({ answer, model, host, ttsReady, onUnauthorized }: AnswerViewProps) {
   const headingId = useId()
+  // The reading is the view's: it holds the hook, and a press reads the
+  // text as it is shown here, the citations staying on the screen.
+  const readAloud = useReadAloud({ onUnauthorized })
 
   return (
     <div className="answer">
       <p className="answer-text">{answer.text}</p>
+      {ttsReady && (
+        <ReadAloudButton
+          state={readAloud.state}
+          problem={readAloud.problem}
+          onToggle={() => readAloud.toggle(answer.text)}
+        />
+      )}
       {answer.citations.length > 0 && (
         <section className="sources">
           <h2 id={headingId}>Sources</h2>

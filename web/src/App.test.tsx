@@ -560,3 +560,132 @@ describe('the reply', () => {
     expect(screen.getByText('The second answer.')).toBeVisible()
   })
 })
+
+// The reading aloud: the button shows beside an answer when health said the
+// reading's files are there, a press reads the answer's text as it is
+// shown, and a reply of UNAUTHORIZED locks the page as any other does. The
+// environment cannot play, so a press is proven as far as the ask to play.
+describe('reading an answer aloud', () => {
+  const HEALTH_TTS = (state: string) => ({
+    ...HEALTH_OK,
+    speech: { state: 'OFF', language: null },
+    tts: { state },
+  })
+
+  function renderPage() {
+    render(<App />)
+  }
+
+  test.each(['READY', 'FAILED'] as const)(
+    'health saying the reading is %s shows the button beside the answer',
+    async (state) => {
+      stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS(state))
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+      expect(screen.getByRole('button', { name: 'Read aloud' })).toBeInTheDocument()
+    },
+  )
+
+  test.each(['OFF', 'NOT_READY'] as const)(
+    'health saying the reading is %s leaves the button out',
+    async (state) => {
+      stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS(state))
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+      expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull()
+    },
+  )
+
+  test('a health reply without tts, as an older server sends, leaves the button out', async () => {
+    stubFetch((path) =>
+      path === '/api/health'
+        ? jsonResponse(HEALTH_OK)
+        : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+    )
+    renderPage()
+    ask()
+    await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+    expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull()
+  })
+
+  test('a press sends the answer text as it is shown, and asks to play it', async () => {
+    const urlMade: string[] = []
+    const madeUrl = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const madeRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: (blob: Blob) => {
+        urlMade.push(String(blob.size))
+        return 'blob:test-1'
+      },
+      configurable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: () => {}, configurable: true })
+
+    try {
+      // The audio reply is an object of the test's own: the environment's
+      // own Response cannot hand its bytes over as a Blob this test can hold.
+      const audioReply = {
+        status: 200,
+        headers: { get: (name: string) => (name === 'content-type' ? 'audio/wav' : null) },
+        blob: () => Promise.resolve(new Blob([new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0])])),
+      } as unknown as Response
+      const fetchMock = stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS('READY'))
+          : path === '/api/speech'
+            ? audioReply
+            : jsonResponse(answered('Anna moved\nto Lisbon.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon.')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
+
+      const speechCall = fetchMock.mock.calls.find(([path]) => path === '/api/speech')
+      expect(speechCall).toBeDefined()
+      expect(JSON.parse(speechCall?.[1]?.body as string)).toEqual({
+        text: 'Anna moved\nto Lisbon.',
+      })
+      await act(async () => {
+        await Promise.resolve() // the reply's bytes become the Blob the page holds
+      })
+      expect(urlMade).toEqual(['8']) // one Blob of the reply's bytes
+    } finally {
+      if (madeUrl !== undefined) Object.defineProperty(URL, 'createObjectURL', madeUrl)
+      if (madeRevoke !== undefined) Object.defineProperty(URL, 'revokeObjectURL', madeRevoke)
+    }
+  })
+
+  test('a reading that answers UNAUTHORIZED locks the page, and the token is gone', async () => {
+    stubFetch((path) =>
+      path === '/api/health'
+        ? jsonResponse(HEALTH_TTS('READY'))
+        : path === '/api/speech'
+          ? jsonResponse(UNAUTHORIZED, 401)
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+    )
+    renderPage()
+    ask()
+    await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
+    await screen.findByText(LOCKED)
+
+    expect(sessionStorage.getItem(TOKEN)).toBeNull()
+    expect(screen.queryByText('Anna moved to Lisbon in March 2024.')).toBeNull()
+  })
+})
