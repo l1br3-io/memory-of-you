@@ -96,13 +96,24 @@ web-check: web-install web-lint web-test web-build
 ingest *args:
     uv run moy-ingest {{args}}
 
-# Serve the app locally (requires Ollama running for full behavior).
+# Serve the app, on loopback by default (requires Ollama running for full
+# behavior). `just serve 0.0.0.0` lets the owner's own devices reach it, over
+# the network and unencrypted; any other host is refused, as `just open` and
+# `just link` need the server on loopback.
 serve host='127.0.0.1' port='8000':
-    uv run uvicorn memory_of_you.api.app:app --host {{host}} --port {{port}}
+    case "{{host}}" in 127.0.0.1|localhost|::1|0.0.0.0) ;; *) echo "just serve: '{{host}}' is not one of 127.0.0.1, localhost, ::1 and 0.0.0.0 (just open and just link need the server on loopback)." >&2; exit 1 ;; esac
+    MOY_SERVE_HOST={{host}} uv run uvicorn memory_of_you.api.app:app --host {{host}} --port {{port}}
 
 # Open the app in the default browser (requires the server running).
 open host='127.0.0.1' port='8000':
     uv run moy-open --host {{host}} --port {{port}}
+
+# Print a one-time address for another device, to open there within a minute
+# (requires the server started as `just serve 0.0.0.0` and its data directory
+# the same). `address` is this machine's on the network, IPv4 or IPv6. Opens
+# no browser.
+link address port='8000':
+    uv run moy-open --link {{address}} --port {{port}}
 
 # Back up the whole data directory into a new directory.
 backup *args:

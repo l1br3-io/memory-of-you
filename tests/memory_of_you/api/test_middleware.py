@@ -1,20 +1,24 @@
 """Tests for memory_of_you.api.middleware: a foreign Host is refused before routing, and every response carries the security headers."""
 
 import json
+import logging
 
 import pytest
 
-from memory_of_you.api.middleware import body_size_declared
+from memory_of_you.api.middleware import body_size_declared, host_admitted, is_address
 from memory_of_you.ask import Answer, AskTimeout, RefusalReason
 from tests.memory_of_you.api.conftest import (
     BODY_LIMIT,
     JSON,
+    PAGE,
     QUESTION,
     TOO_LARGE,
     ScriptedEngine,
     envelope,
 )
 from tests.memory_of_you.api.test_answers import A_GRAPH_ERROR, AN_ANSWER
+from tests.memory_of_you.api.test_bind import ADDRESSES, NOT_ADDRESSES
+from tests.memory_of_you.api.test_logging import logged, written_by_the_app
 
 REFUSED_HOST = {
     "error": {
@@ -334,3 +338,224 @@ def test_every_response_carries_the_security_headers_errors_included(
         response = getattr(client, method)(path, **sent)
 
     carrying(response, status)
+
+
+# ---- The door under the wildcard bind ----
+
+WILDCARD = "0.0.0.0"
+THE_ADDRESS = "192.168.1.20"
+LOGGER = "memory_of_you.api.middleware"
+
+ADMITTED_UNDER_THE_WILDCARD = [
+    ("an address and a port", "192.168.1.20:8000"),
+    ("an address alone", THE_ADDRESS),
+    ("another address of a network", "10.0.0.2"),
+    ("an IPv6 address in brackets", "[fd00::1]:8000"),
+    ("an address mapped in IPv6", "[::ffff:192.168.1.20]"),
+    ("a listed name in upper case", "LOCALHOST:8000"),
+    ("the loopback address and a port", "127.0.0.1:8000"),
+    ("the loopback name and a port", "localhost:8000"),
+    ("the IPv6 loopback address in brackets", "[::1]:8000"),
+]
+
+REFUSED_UNDER_THE_WILDCARD = [
+    ("a foreign name", "evil.example"),
+    ("a name of the network", "moy.local"),
+    ("an address as a prefix of a name", "192.168.1.20.evil.com"),
+    ("the loopback address as a prefix of a name", "127.0.0.1.evil.example"),
+    ("localhost as a prefix of a name", "localhost.evil.example"),
+    ("an address with leading zeros", "192.168.001.020"),
+    ("an address with a trailing dot", "192.168.1.20."),
+    ("user information after", "127.0.0.1@evil.example"),
+    ("user information before an address", "evil.example@192.168.1.20"),
+    ("an address and user information", "192.168.1.20@evil.example"),
+    ("a bracket never closed", "[::1"),
+    ("no host at all", ""),
+]
+
+
+def by(address: str) -> dict[str, str]:
+    return {"host": address}
+
+
+@pytest.mark.parametrize(
+    "host",
+    [row[1] for row in ADMITTED_UNDER_THE_WILDCARD],
+    ids=[row[0] for row in ADMITTED_UNDER_THE_WILDCARD],
+)
+def test_under_the_wildcard_bind_an_address_host_is_admitted_with_the_token(api, host):
+    with api.serving(api.settings(serve_host=WILDCARD)) as client:
+        response = client.get("/api/health", headers=by(host))
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "OK"
+
+
+@pytest.mark.parametrize(
+    "host",
+    [row[1] for row in REFUSED_UNDER_THE_WILDCARD],
+    ids=[row[0] for row in REFUSED_UNDER_THE_WILDCARD],
+)
+def test_under_the_wildcard_bind_a_name_that_is_not_listed_is_refused_and_the_engine_is_never_called(
+    api, host
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+
+    with api.serving(api.settings(serve_host=WILDCARD)) as client:
+        response = client.post("/api/answers", json=QUESTION, headers=by(host))
+
+    assert response.status_code == 400
+    assert response.json() == REFUSED_HOST
+    carrying(response, 400)
+    assert api.engine.calls == []
+
+
+@pytest.mark.parametrize(
+    "method, path",
+    [
+        ("get", "/api/health"),
+        ("get", "/"),
+        ("post", "/api/token"),
+        ("post", "/api/answers"),
+        ("get", "/api/nope"),
+    ],
+    ids=[
+        "health",
+        "the page",
+        "the one address that needs no token",
+        "the ask path",
+        "an unknown path",
+    ],
+)
+def test_under_the_wildcard_bind_a_foreign_name_is_refused_whatever_the_path(
+    api, method, path
+):
+    api.build_the_page()
+
+    with api.serving(api.settings(serve_host=WILDCARD), without_token=True) as client:
+        response = getattr(client, method)(path, headers=by("evil.example"))
+
+    assert response.status_code == 400  # routing never ran: not a 401 nor a 404
+    assert response.json() == REFUSED_HOST
+
+
+def test_under_the_wildcard_bind_a_listed_name_goes_in_and_one_that_is_not_is_refused(
+    api,
+):
+    settings = api.settings(
+        serve_host=WILDCARD, allowed_hosts=("localhost", "moy.local")
+    )
+
+    with api.serving(settings) as client:
+        listed = client.get("/api/health", headers=by("moy.local:8000"))
+        foreign = client.get("/api/health", headers=by("evil.example"))
+
+    assert listed.status_code == 200
+    assert foreign.status_code == 400
+
+
+def test_under_the_wildcard_bind_the_request_log_of_a_refused_host_holds_no_address(
+    api, caplog
+):
+    api.engine = ScriptedEngine(AN_ANSWER)
+    hosts = [row[1] for row in REFUSED_UNDER_THE_WILDCARD]
+
+    with (
+        caplog.at_level(logging.DEBUG),
+        api.serving(api.settings(serve_host=WILDCARD)) as client,
+    ):
+        for host in hosts:
+            client.get("/api/health", headers=by(host))
+        client.get("/api/health", headers=by(THE_ADDRESS))
+
+    assert [
+        (line["method"], line["path"], line["status"]) for line in logged(caplog)
+    ] == [("GET", "/api/health", "400")] * len(hosts) + [("GET", "/api/health", "200")]
+    said = "\n".join(record.getMessage() for record in written_by_the_app(caplog))
+    # The empty host is in any text, so it is left out of this count.
+    for host in filter(None, hosts + [THE_ADDRESS]):
+        assert (
+            host not in said
+        )  # the method, the path, the status and the duration alone
+
+
+@pytest.mark.parametrize(
+    "serve_host",
+    ["127.0.0.1", "localhost", "::1"],
+    ids=["the default", "the name", "the IPv6 address"],
+)
+def test_under_a_loopback_bind_an_address_is_refused_and_the_three_names_admitted_as_before(
+    api, serve_host
+):
+    with api.serving(api.settings(serve_host=serve_host)) as client:
+        refused = [
+            client.get("/api/health", headers=by(host)).status_code
+            for host in ("192.168.1.20:8000", WILDCARD)
+        ]
+        admitted = [
+            client.get("/api/health", headers=by(host)).status_code
+            for host in ("127.0.0.1:8000", "localhost:8000", "[::1]:8000")
+        ]
+
+    assert refused == [400, 400]
+    assert admitted == [200, 200, 200]
+
+
+def test_under_the_wildcard_bind_with_a_build_present_the_page_follows_the_host(
+    api,
+):
+    api.build_the_page()
+
+    with api.serving(api.settings(serve_host=WILDCARD), without_token=True) as client:
+        by_address = client.get("/", headers=by("192.168.1.20:8000"))
+        by_name = client.get("/", headers=by("evil.example"))
+
+    assert by_address.status_code == 200
+    assert PAGE in by_address.text
+    assert by_name.status_code == 400
+    assert by_name.json() == REFUSED_HOST
+    assert PAGE not in by_name.text
+
+
+# ---- The two functions of the host check ----
+
+
+@pytest.mark.parametrize(
+    "text", [row[0] for row in ADDRESSES], ids=[row[1] for row in ADDRESSES]
+)
+def test_is_address_reads_what_the_address_library_reads(text):
+    assert is_address(text) is True
+
+
+@pytest.mark.parametrize(
+    "text", [row[0] for row in NOT_ADDRESSES], ids=[row[1] for row in NOT_ADDRESSES]
+)
+def test_is_address_refuses_what_the_address_library_refuses(text):
+    assert is_address(text) is False
+
+
+LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+ADMITTED = [
+    ("a listed name", "localhost", False, True),
+    ("a listed name, under the wildcard", "localhost", True, True),
+    ("an address, under the wildcard", THE_ADDRESS, True, True),
+    ("the wildcard itself, under the wildcard", WILDCARD, True, True),
+    ("an address, under a loopback bind", THE_ADDRESS, False, False),
+    ("the wildcard itself, under a loopback bind", WILDCARD, False, False),
+    ("a foreign name, under a loopback bind", "evil.example", False, False),
+    ("a foreign name, under the wildcard", "evil.example", True, False),
+    ("a name that mimics an address, under the wildcard", "192.168.1.20.", True, False),
+    ("the empty host, under a loopback bind", "", False, False),
+    ("the empty host, under the wildcard", "", True, False),
+]
+
+
+@pytest.mark.parametrize(
+    "host, any_address, expected",
+    [row[1:] for row in ADMITTED],
+    ids=[row[0] for row in ADMITTED],
+)
+def test_host_admitted_takes_a_listed_name_or_under_the_wildcard_an_address(
+    host, any_address, expected
+):
+    assert host_admitted(host, LOOPBACK_NAMES, any_address) is expected

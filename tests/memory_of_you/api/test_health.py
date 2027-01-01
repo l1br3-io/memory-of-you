@@ -15,7 +15,7 @@ from starlette.routing import Route
 
 from memory_of_you import __version__
 from memory_of_you.api.app import app, create_app
-from memory_of_you.api.settings import ApiSettings
+from memory_of_you.api.settings import ANY_ADDRESS, SERVE_HOSTS, ApiSettings
 from memory_of_you.graph import cloud_key
 from memory_of_you.graph.cloud import CloudHealth
 from tests.memory_of_you.api.conftest import BASE_URL, FakeOllama, no_engine
@@ -193,6 +193,7 @@ def test_the_api_settings_default_to_the_contract():
     assert settings.health_timeout_seconds == 2.0
     assert settings.allowed_hosts == ("127.0.0.1", "localhost", "::1")
     assert settings.max_body_bytes == 64 * 1024
+    assert settings.serve_host == "127.0.0.1"
 
 
 def test_allowed_hosts_come_from_the_environment(monkeypatch):
@@ -214,6 +215,71 @@ def test_a_body_limit_that_cannot_work_fails_naming_the_field(monkeypatch, value
     # Zero would refuse every body and start as if nothing were wrong; below
     # zero is not a size at all, and the app would fall over as it is built.
     with pytest.raises(ValidationError, match="max_body_bytes"):
+        ApiSettings()
+
+
+# ---- The serve host ----
+
+
+def test_the_serve_hosts_are_the_wildcard_and_the_three_loopback_names():
+    assert ANY_ADDRESS == "0.0.0.0"
+    assert SERVE_HOSTS == ("127.0.0.1", "localhost", "::1", ANY_ADDRESS)
+
+
+def test_the_serve_host_is_the_loopback_address_by_default_and_no_address_bind(
+    monkeypatch,
+):
+    settings = ApiSettings()
+
+    assert settings.serve_host == "127.0.0.1"
+    assert settings.any_address is False
+
+
+def test_the_wildcard_read_from_the_environment_makes_the_bind_one_of_any_address(
+    monkeypatch,
+):
+    monkeypatch.setenv("MOY_SERVE_HOST", "0.0.0.0")
+
+    settings = ApiSettings()
+
+    assert settings.serve_host == "0.0.0.0"
+    assert settings.any_address is True
+
+
+@pytest.mark.parametrize(
+    "host", ["localhost", "::1"], ids=["a name", "an IPv6 address"]
+)
+def test_a_loopback_name_read_from_the_environment_is_taken_as_read_and_is_no_wildcard(
+    monkeypatch, host
+):
+    monkeypatch.setenv("MOY_SERVE_HOST", host)
+
+    settings = ApiSettings()
+
+    assert settings.serve_host == host
+    assert settings.any_address is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["192.168.1.20", "::", "LOCALHOST", "0.0.0.0 ", ""],
+    ids=[
+        "an address of a network",
+        "the IPv6 wildcard",
+        "a listed name in upper case",
+        "the wildcard with a space after it",
+        "the empty string",
+    ],
+)
+def test_a_serve_host_that_is_not_one_of_the_four_fails_naming_the_field(
+    monkeypatch, value
+):
+    monkeypatch.setenv("MOY_SERVE_HOST", value)
+
+    # One address would leave the machine's own `just open` with nothing to
+    # ask; `::` is not reasoned about; and nothing is normalised, so neither
+    # a case nor a space turns something else into a listed host.
+    with pytest.raises(ValidationError, match="serve_host"):
         ApiSettings()
 
 

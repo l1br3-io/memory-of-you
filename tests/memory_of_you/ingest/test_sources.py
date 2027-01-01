@@ -34,7 +34,11 @@ from memory_of_you.ingest.journal import (
     export_fingerprint,
 )
 from memory_of_you.ingest.source import SOURCE_ID, Account, Reading
-from memory_of_you.ingest.sources import read_export, reading_fingerprint
+from memory_of_you.ingest.sources import (
+    read_export,
+    reading_fingerprint,
+    telegram_instance,
+)
 from memory_of_you.telegram_export import Chat, ChatKind, Export, load_export
 from memory_of_you.telegram_export.model import Conversation
 from tests.memory_of_you.fakes.source import (
@@ -146,6 +150,7 @@ def plan(name: str, chat_id: int) -> EpisodePlan:
         first_id=1,
         last_id=1,
         message_count=1,
+        message_ids=(1,),
         body="body",
         body_hash="hash",
         reference_time=datetime(2024, 3, 5, tzinfo=UTC),
@@ -225,7 +230,12 @@ def test_telegram_and_files_are_the_sources_this_build_knows():
     assert TELEGRAM_ID == "telegram"
     assert TELEGRAM_TITLE == "Telegram chat"
     assert TELEGRAM == Source(
-        TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, read_export, reading_fingerprint
+        TELEGRAM_ID,
+        "Telegram",
+        TELEGRAM_TITLE,
+        read_export,
+        reading_fingerprint,
+        instance=telegram_instance,
     )
     assert FILES == Source(
         "files", "Files", "File", read_folder, folder_fingerprint, form="document"
@@ -428,7 +438,7 @@ def test_a_new_journal_writes_its_source_as_it_writes_the_fingerprint(tmp_path):
     assert written == {
         SOURCE_KEY: "telegram",
         FINGERPRINT_KEY: TELEGRAMS,
-        "schema_version": "1",
+        "schema_version": "2",
         LIMITS_KEY: LIMITS,
     }
 
@@ -519,6 +529,6 @@ def test_the_tables_are_as_they_were_and_chats_is_keyed_by_chat_id_alone(tmp_pat
     finally:
         reader.close()
 
-    assert SCHEMA_VERSION == "1"
+    assert SCHEMA_VERSION == "2"
     assert keys == [("chat_id", 1)]
-    assert version == ("1",)
+    assert version == ("2",)

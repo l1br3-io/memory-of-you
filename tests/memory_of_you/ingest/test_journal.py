@@ -50,6 +50,7 @@ def plan(number: int, chat_id: int = 123) -> EpisodePlan:
         first_id=number,
         last_id=number,
         message_count=1,
+        message_ids=(number,),
         body=fixtures.TEXT_MARKER,
         body_hash=f"hash-{number}",
         reference_time=AT,
@@ -114,6 +115,7 @@ def test_a_journal_has_the_tables_and_columns_of_the_spec(tmp_path):
         "attempts",
         "last_error",
         "updated_at",
+        "message_ids",
     ]
 
 

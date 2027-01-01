@@ -9,7 +9,7 @@ export const HEADING = 'Memory of you'
 export const LEDE = 'Ask a question about your past, answered from your Telegram history.'
 export const LABEL = 'Your question'
 export const PENDING = 'Searching your history...'
-export const LOCKED = 'This page opens with just open.'
+export const LOCKED = 'This page opens with just open, or with the address that just link prints.'
 // The cloud's box: what it is called, and the one line under it.
 export const CLOUD_LABEL = 'Answer with the cloud model (cloud-model at cloud.example)'
 export const CLOUD_LINE =

@@ -160,3 +160,82 @@ def test_nothing_of_a_failed_request_appears_in_no_record(api, caplog, sent, sta
     assert not any(
         MARKER in record.getMessage() for record in written_by_the_app(caplog)
     )
+
+
+# ---- The start under the wildcard bind ----
+
+APP_LOGGER = "memory_of_you.api.app"
+WILDCARD = "0.0.0.0"
+THE_WARNING = "api.startup serve=0.0.0.0: other devices reach this server, unencrypted"
+
+
+def warnings_of_the_app(caplog) -> list[tuple[int, str]]:
+    """What the app's own logger wrote at WARNING or above, as level and message."""
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == APP_LOGGER and record.levelno >= logging.WARNING
+    ]
+
+
+def test_under_the_wildcard_bind_the_start_warns_once_and_no_other_record_is_new(
+    api, monkeypatch, caplog
+):
+    caplog.set_level(logging.DEBUG, logger="memory_of_you")
+    monkeypatch.setenv("MOY_ALLOWED_HOSTS", '["marker-7f3a.example"]')
+
+    with api.serving():
+        pass
+    on_loopback = warnings_of_the_app(caplog)
+    caplog.clear()
+    with api.serving(api.settings(serve_host=WILDCARD)):
+        pass
+
+    under_the_wildcard = warnings_of_the_app(caplog)
+    the_one = (logging.WARNING, THE_WARNING)
+    assert under_the_wildcard.count(the_one) == 1
+    assert [record for record in under_the_wildcard if record != the_one] == on_loopback
+    assert the_one not in on_loopback
+    assert [
+        record.getMessage().count(THE_WARNING) for record in written_by_the_app(caplog)
+    ].count(1) == 1  # once in every record of the app's loggers, at any level
+    assert "marker-7f3a" not in caplog.text  # no setting and no address in it
+    assert str(api.data_dir) not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "serve_host",
+    ["127.0.0.1", "localhost", "::1"],
+    ids=["the default", "the name", "the IPv6 address"],
+)
+def test_under_a_loopback_bind_the_start_writes_no_such_warning(
+    api, caplog, serve_host
+):
+    caplog.set_level(logging.DEBUG, logger="memory_of_you")
+
+    with api.serving(api.settings(serve_host=serve_host)):
+        pass
+
+    assert not any(THE_WARNING in record.getMessage() for record in caplog.records)
+
+
+def test_the_warning_comes_right_after_the_process_is_readied_and_before_the_token_is_read(
+    api,
+):
+    class OnTheTimeline(logging.Handler):
+        """Puts the warning on the fixture's timeline, between the steps of the lifespan."""
+
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage() == THE_WARNING:
+                api.events.append("warning")
+
+    handler = OnTheTimeline()
+    logger = logging.getLogger(APP_LOGGER)
+    logger.addHandler(handler)
+    try:
+        with api.serving(api.settings(serve_host=WILDCARD)) as client:
+            client.get("/api/health")
+    finally:
+        logger.removeHandler(handler)
+
+    assert api.events == ["prepare", "warning", "data_dir", "token", "open", "close"]

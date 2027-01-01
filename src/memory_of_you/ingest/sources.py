@@ -8,12 +8,17 @@ from memory_of_you.ingest.episodes import TELEGRAM_ID, TELEGRAM_TITLE
 from memory_of_you.ingest.journal import export_fingerprint
 from memory_of_you.ingest.settings import IngestSettings
 from memory_of_you.ingest.source import Account, Reading, Source
-from memory_of_you.telegram_export import load_export
+from memory_of_you.telegram_export import Export, load_export
 
 
 def read_export(folder: Path, settings: IngestSettings) -> Reading:
     """Telegram's folder as a reading: the export, and an empty account, since Telegram places every message it parses."""
     return Reading(load_export(folder), Account(), ())
+
+
+def telegram_instance(export_dir: Path, export: Export) -> str | None:
+    """The account that made a Telegram export: the owner's id prefixed the way Telegram writes its senders, or `None` when the export does not say. The id is never printed."""
+    return None if export.owner_id is None else f"user{export.owner_id}"
 
 
 def reading_fingerprint(folder: Path, reading: Reading) -> str:
@@ -22,7 +27,12 @@ def reading_fingerprint(folder: Path, reading: Reading) -> str:
 
 
 TELEGRAM = Source(
-    TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, read_export, reading_fingerprint
+    TELEGRAM_ID,
+    "Telegram",
+    TELEGRAM_TITLE,
+    read_export,
+    reading_fingerprint,
+    instance=telegram_instance,
 )
 # The source the files module adds, of form document (decision 12).
 FILES = Source(

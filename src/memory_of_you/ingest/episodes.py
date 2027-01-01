@@ -77,6 +77,9 @@ class EpisodePlan:
     first_id: int
     last_id: int
     message_count: int
+    message_ids: tuple[
+        int, ...
+    ]  # the ids of the episode's messages, in order; len == message_count
     body: str
     body_hash: str  # sha256 of the body
     reference_time: datetime  # timezone-aware UTC
@@ -123,8 +126,10 @@ def plan_chat(
     messages: Sequence[Message],
     settings: IngestSettings,
     source: "Source | None" = None,
+    *,
+    start: int = 0,
 ) -> list[EpisodePlan]:
-    """A conversation's messages, in order, cut into episodes inside the limits; each message whole, in exactly one episode. `source` is `None` for Telegram."""
+    """A conversation's messages, in order, cut into episodes inside the limits; each message whole, in exactly one episode. `source` is `None` for Telegram. `start` is the ordinal of `messages[0]` in the chat's whole stream, and every episode's `start_ordinal` counts from it; left out, the plan is the whole chat's."""
     kind = str(chat.kind)
     # Only a source's own code can give another kind, so it is refused as it is planned.
     if KIND.fullmatch(kind) is None:
@@ -143,7 +148,7 @@ def plan_chat(
     plans: list[EpisodePlan] = []
     episode: list[Message] = []
     length = len(header_line)
-    planned = 0
+    planned = start
     for message in messages:
         line = _line(message, header.source)
         if episode and _closes(episode, length, line, message, settings):
@@ -189,6 +194,7 @@ def _plan(
         first_id=messages[0].id,
         last_id=messages[-1].id,
         message_count=len(messages),
+        message_ids=tuple(message.id for message in messages),
         body=body,
         body_hash=hashlib.sha256(body.encode("utf-8")).hexdigest(),
         reference_time=_reference_time(messages),

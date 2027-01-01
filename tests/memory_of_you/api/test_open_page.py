@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from memory_of_you.api import open_page
+from memory_of_you.api import open_page, tickets
 from memory_of_you.api.open_page import main
 from memory_of_you.api.token import TOKEN_FILE_NAME, ensure_token
 from memory_of_you.settings import AppSettings
@@ -429,3 +429,351 @@ def test_just_open_runs_moy_open_with_the_host_and_the_port_as_just_serve_takes_
         "    uv run moy-open --host {{host}} --port {{port}}",
     ]
     assert recipe_of("serve")[0] == "serve host='127.0.0.1' port='8000':"
+
+
+# ---- `--link`: the line for another device ----
+
+A_DEVICE = "192.168.1.20"
+THE_LINE = (
+    "Open on your device within 60 seconds, with the server started as "
+    f"just serve 0.0.0.0: http://{A_DEVICE}:8000/#ticket={TICKET}"
+)
+THE_HOSTS_LINE = (
+    "moy-open: asks for a ticket on this machine only; '{host}' is not loopback, "
+    "so nothing was sent."
+)
+THE_ADDRESSES_LINE = (
+    "moy-open: just link takes this machine's IPv4 or IPv6 address; '{address}' "
+    "is not one, so nothing was asked."
+)
+
+
+@pytest.fixture
+def reads(monkeypatch) -> list:
+    """Each call of `read_token` the command made, in place of reading the file."""
+    calls: list[Path] = []
+    monkeypatch.setattr(
+        open_page, "read_token", lambda data_dir: calls.append(data_dir)
+    )
+    return calls
+
+
+def refused_before_the_process_and_the_token_file(command, reads) -> None:
+    """What a refusal before `prepare_process` leaves: no process readied, no token file read, no request, no launch."""
+    assert command.prepared == []  # before prepare_process
+    assert reads == []  # the token file not read
+    assert command.server.requests == []
+    assert command.browser.addresses == []
+
+
+def test_with_link_one_request_with_the_header_the_line_on_stdout_no_launch_and_nothing_else(
+    command,
+):
+    token = command.given_a_token()
+
+    run = command.run("--link", A_DEVICE)
+
+    assert (run.status, run.out, run.err) == (0, THE_LINE + "\n", "")
+    (request,) = command.server.requests
+    assert request.method == "POST"
+    assert str(request.url) == f"{THE_SERVER}/api/tickets"  # asked on this machine
+    assert request.headers["authorization"] == f"Bearer {token}"
+    assert command.browser.addresses == []  # no browser is opened
+    (settings,) = command.prepared
+    assert settings.data_dir == command.data_dir
+    holds_nothing_secret(run, token)  # the line holds a ticket, never the token
+
+
+@pytest.mark.parametrize(
+    "address, port, printed",
+    [
+        ("fd00::1", "8000", "http://[fd00::1]:8000"),
+        (A_DEVICE, "8123", f"http://{A_DEVICE}:8123"),
+    ],
+    ids=["an IPv6 address, in brackets", "another port"],
+)
+def test_the_line_holds_the_address_given_and_the_port_of_the_request(
+    command, address, port, printed
+):
+    command.given_a_token()
+
+    run = command.run("--link", address, "--port", port)
+
+    assert run.out == THE_LINE.replace(f"http://{A_DEVICE}:8000", printed) + "\n"
+    (request,) = command.server.requests
+    assert str(request.url) == f"http://127.0.0.1:{port}/api/tickets"
+
+
+def test_the_seconds_in_the_line_are_read_from_the_store_when_the_command_runs(
+    command, monkeypatch
+):
+    command.given_a_token()
+    monkeypatch.setattr(tickets, "TICKET_TTL_SECONDS", 300)
+
+    run = command.run("--link", A_DEVICE)
+
+    assert run.out == THE_LINE.replace("within 60 seconds", "within 300 seconds") + "\n"
+
+
+def test_with_link_the_ticket_is_still_asked_where_the_host_says(command):
+    command.given_a_token()
+
+    run = command.run("--link", A_DEVICE, "--host", "localhost", "--port", "8123")
+
+    assert run.status == 0
+    (request,) = command.server.requests
+    assert str(request.url) == "http://localhost:8123/api/tickets"
+    assert (
+        run.out
+        == THE_LINE.replace(f"http://{A_DEVICE}:8000", f"http://{A_DEVICE}:8123") + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "answer", [False, OSError("no xdg-open")], ids=["it answered False", "it raised"]
+)
+def test_with_link_launches_nothing_whatever_the_browser_would_have_answered(
+    command, answer
+):
+    command.given_a_token()
+    command.browser = Browser(answer)
+
+    run = command.run("--link", A_DEVICE)
+
+    assert (run.status, run.out) == (0, THE_LINE + "\n")
+    assert command.browser.addresses == []
+
+
+# ---- A host that is not loopback ----
+
+
+NOT_LOOPBACK = [
+    ("an address of a network", "192.168.1.5"),
+    ("the wildcard", "0.0.0.0"),
+    ("the IPv6 wildcard", "::"),
+    ("a name of the network", "moy.local"),
+    ("an address of a network, mapped in IPv6", "::ffff:192.168.1.5"),
+    ("a name that mimics the loopback name", "localhost.evil.example"),
+    ("a line break after the loopback name, in upper case", "LOCALHOST\nrm -rf /"),
+]
+
+
+@pytest.mark.parametrize(
+    "host", [row[1] for row in NOT_LOOPBACK], ids=[row[0] for row in NOT_LOOPBACK]
+)
+@pytest.mark.parametrize(
+    "link", [(), ("--link", A_DEVICE)], ids=["without --link", "with --link"]
+)
+def test_a_host_that_is_not_loopback_is_refused_in_one_line_before_the_token_file_is_read(
+    command, reads, host, link
+):
+    line = its_one_line(command.run("--host", host, *link))
+
+    assert line == THE_HOSTS_LINE.format(host=" ".join(host.splitlines()))
+    refused_before_the_process_and_the_token_file(command, reads)
+
+
+LOOPBACK = [
+    ("the loopback address", "127.0.0.1", "http://127.0.0.1:8000"),
+    ("LOCALHOST, in upper case", "LOCALHOST", "http://localhost:8000"),
+    ("another loopback address", "127.5.6.7", "http://127.5.6.7:8000"),
+    ("an address mapped in IPv6", "::ffff:127.0.0.1", "http://[::ffff:127.0.0.1]:8000"),
+]
+
+
+@pytest.mark.parametrize(
+    "host, address", [row[1:] for row in LOOPBACK], ids=[row[0] for row in LOOPBACK]
+)
+def test_a_loopback_host_goes_through_in_any_case_and_as_mapped(command, host, address):
+    command.given_a_token()
+
+    assert command.run("--host", host).status == 0
+
+    (request,) = command.server.requests
+    assert str(request.url) == f"{address}/api/tickets"
+    assert len(command.browser.addresses) == 1  # and the page was opened
+
+
+# ---- An address that is no literal, or names no machine ----
+
+
+NOT_AN_ADDRESS = [
+    ("a name", "moy.local"),
+    ("the loopback name", "localhost"),
+    ("an address as a URL", "http://192.168.1.20"),
+    ("the wildcard", "0.0.0.0"),
+    ("the IPv6 wildcard", "::"),
+    ("an address with leading zeros", "192.168.001.020"),
+    ("an address and a port", "192.168.1.20:8000"),
+    ("a name that mimics an address", "192.168.1.20.evil.com"),
+    ("nothing", ""),
+    ("a line break in the address", "192.168.1.20\nrm -rf /"),
+]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [row[1] for row in NOT_AN_ADDRESS],
+    ids=[row[0] for row in NOT_AN_ADDRESS],
+)
+def test_an_address_that_is_no_literal_or_names_no_machine_is_refused_in_one_line_before_the_token_file_is_read(
+    command, reads, address
+):
+    line = its_one_line(command.run("--link", address))
+
+    assert line == THE_ADDRESSES_LINE.format(address=" ".join(address.splitlines()))
+    refused_before_the_process_and_the_token_file(command, reads)
+
+
+# ---- The failures of `just link`, worded as `just open` words them ----
+
+
+def test_with_link_and_no_token_file_it_fails_in_one_line_and_leaves_the_directory_as_it_was(
+    command,
+):
+    command.data_dir.mkdir()
+    assert under(command.data_dir) == []
+
+    line = its_one_line(command.run("--link", A_DEVICE))
+
+    assert line.startswith("moy-open: ")
+    assert str(command.data_dir / TOKEN_FILE_NAME) in line
+    assert under(command.data_dir) == []  # the file is never made here
+    assert command.server.requests == []
+    assert command.browser.addresses == []
+
+
+def test_with_link_a_token_file_that_holds_no_token_fails_in_one_line_that_says_nothing_of_it(
+    command,
+):
+    command.data_dir.mkdir()
+    (command.data_dir / TOKEN_FILE_NAME).write_text("marker-7f3a with a space")
+
+    line = its_one_line(command.run("--link", A_DEVICE))
+
+    assert "marker-7f3a" not in line
+    assert command.server.requests == []
+
+
+def test_with_link_a_setting_the_environment_refused_is_said_first(
+    command, monkeypatch
+):
+    monkeypatch.setenv("MOY_LOG_LEVEL", "LOUD-marker")
+
+    line = its_one_line(command.run("--link", "moy.local", "--host", "192.168.1.5"))
+
+    assert "MOY_LOG_LEVEL" in line
+    assert "LOUD-marker" not in line
+    assert "moy.local" not in line and "192.168.1.5" not in line
+    assert command.prepared == []
+
+
+def test_the_hosts_refusal_comes_before_the_addresses(command, reads):
+    line = its_one_line(command.run("--link", "moy.local", "--host", "192.168.1.5"))
+
+    assert line == THE_HOSTS_LINE.format(host="192.168.1.5")
+    refused_before_the_process_and_the_token_file(command, reads)
+
+
+@pytest.mark.parametrize(
+    "failure", [row[2] for row in NOT_REACHABLE], ids=[row[0] for row in NOT_REACHABLE]
+)
+def test_with_link_a_server_that_does_not_answer_fails_in_one_line_naming_the_address(
+    command, failure
+):
+    token = command.given_a_token()
+    command.server = Server(failure)
+
+    run = command.run("--link", A_DEVICE)
+
+    line = its_one_line(run)
+    assert line.startswith(f"moy-open: The server did not answer at {THE_SERVER} (")
+    assert command.browser.addresses == []
+    holds_nothing_secret(run, token, TICKET)
+
+
+@pytest.mark.parametrize(
+    "answer", [row[1] for row in NO_TICKET], ids=[row[0] for row in NO_TICKET]
+)
+def test_with_link_an_answer_that_is_no_ticket_fails_in_one_line_that_quotes_nothing_of_it(
+    command, answer
+):
+    token = command.given_a_token()
+    command.server = Server(answer)
+
+    run = command.run("--link", A_DEVICE)
+
+    line = its_one_line(run)
+    assert line.startswith(f"moy-open: The server at {THE_SERVER} answered")
+    assert not answer.text or answer.text not in line  # nothing of it is echoed
+    assert "rm -rf" not in line
+    assert command.browser.addresses == []
+    holds_nothing_secret(run, token, TICKET)
+
+
+def test_with_link_a_401_says_the_server_holds_another_token_and_to_start_it_again(
+    command,
+):
+    command.given_a_token()
+    command.server = Server(httpx.Response(401, json=ENVELOPE))
+
+    line = its_one_line(command.run("--link", A_DEVICE))
+
+    assert "401" in line
+    assert "again" in line
+
+
+def test_with_link_a_redirect_is_answered_and_not_followed(command):
+    command.given_a_token()
+    command.server = Server(httpx.Response(302, headers={"location": "/elsewhere"}))
+
+    line = its_one_line(command.run("--link", A_DEVICE))
+
+    assert "302" in line
+    assert len(command.server.requests) == 1  # the one it made, and no second
+    assert command.browser.addresses == []
+
+
+# ---- Over every outcome with `--link` ----
+
+
+def with_a_token_file_holding_no_token(command: MoyOpen) -> str:
+    command.data_dir.mkdir()
+    marker = "marker-7f3a with a space"
+    (command.data_dir / TOKEN_FILE_NAME).write_text(marker)
+    return marker
+
+
+def with_a_redirect(command: MoyOpen) -> str:
+    token = command.given_a_token()
+    command.server = Server(httpx.Response(302, headers={"location": "/elsewhere"}))
+    return token
+
+
+LINK_OUTCOMES = [
+    ("printed", with_a_token),
+    ("no token file", without_a_token_file),
+    ("a token file that holds no token", with_a_token_file_holding_no_token),
+    ("the server not reachable", with_the_server_unreachable),
+    ("no ticket in the answer", with_no_ticket_in_the_answer),
+    ("a redirect", with_a_redirect),
+]
+
+
+@pytest.mark.parametrize(
+    "arrange", [row[1] for row in LINK_OUTCOMES], ids=[row[0] for row in LINK_OUTCOMES]
+)
+def test_over_each_outcome_with_link_no_line_holds_the_token_and_nothing_is_launched(
+    command, arrange
+):
+    secret = arrange(command)
+
+    run = command.run("--link", A_DEVICE)
+
+    # The line of a success holds the ticket by design, and the token never.
+    holds_nothing_secret(run, *([secret] if secret else []))
+    assert (TICKET in run.out) is (arrange is with_a_token)
+    assert (run.status, run.err.count("\n")) == (
+        (0, 0) if arrange is with_a_token else (1, 1)
+    )
+    assert command.browser.addresses == []

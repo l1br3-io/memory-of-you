@@ -351,3 +351,56 @@ print(json.dumps({"not_stdlib": not_stdlib, "heavy": heavy}))
         "memory_of_you.errors",
     ]
     assert seen["heavy"] == []
+
+
+# ---- The same under the wildcard bind ----
+
+WILDCARD = "0.0.0.0"
+
+
+def test_under_the_wildcard_bind_a_file_that_holds_no_token_stops_the_start_without_saying_what_it_holds(
+    api,
+):
+    token_file(api.data_dir).write_text(f"{MARKER} with a space")
+
+    with (
+        pytest.raises(TokenError) as stopped,
+        api.serving(api.settings(serve_host=WILDCARD)),
+    ):
+        pass  # the server never serves
+
+    printed = the_printout(stopped.value)
+    assert str(token_file(api.data_dir)) in printed
+    assert RULE in printed
+    assert MARKER not in printed
+
+
+@ON_POSIX
+def test_under_the_wildcard_bind_a_link_that_points_at_nothing_stops_the_start_and_is_left_as_it_is(
+    api,
+):
+    nowhere = api.data_dir / "nowhere"
+    link = token_file(api.data_dir)
+    link.symlink_to(nowhere)
+
+    with (
+        pytest.raises(TokenError) as stopped,
+        api.serving(api.settings(serve_host=WILDCARD)),
+    ):
+        pass
+
+    assert str(link) in str(stopped.value)
+    assert link.is_symlink()
+    assert os.readlink(link) == str(nowhere)
+    assert not nowhere.exists()
+
+
+def test_under_the_wildcard_bind_a_start_on_an_empty_data_directory_makes_the_token_and_serves(
+    api,
+):
+    assert not token_file(api.data_dir).exists()  # an empty data directory
+
+    with api.serving(api.settings(serve_host=WILDCARD)) as client:
+        assert client.get("/api/health").status_code == 200
+
+    assert token_file(api.data_dir).is_file()

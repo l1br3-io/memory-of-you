@@ -1,5 +1,6 @@
 """The middleware that makes a localhost API safe to run next to every other page in the browser: the host check, the caller token at the door, the body limit, the security headers and the request log."""
 
+import ipaddress
 import logging
 import time
 from typing import Protocol
@@ -56,6 +57,27 @@ def hostname(scope: Scope) -> str:
     return host.rsplit(":", 1)[0].lower()
 
 
+def is_address(host: str) -> bool:
+    """Whether `host` is an address literal, as `ipaddress.ip_address` reads one: IPv4 or IPv6, mapped, with a scope, or the wildcard. A name that mimics an address is not one."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def host_admitted(host: str, allowed_hosts: frozenset[str], any_address: bool) -> bool:
+    """Whether a request under `host` may go in: the host is listed, or the bind is the wildcard and the host is an address. The empty host never goes in.
+
+    DNS rebinding sends a name, so on every bind a name goes in only when it
+    is listed; under the wildcard bind an address goes in because the owner's
+    devices reach the machine by one, and no list can know them all.
+    """
+    if not host:
+        return False
+    return host in allowed_hosts or (any_address and is_address(host))
+
+
 def body_size_declared(scope: Scope) -> int | None:
     """How many bytes the request's `Content-Length` says the body holds; None without the header, or with one that is not a plain count."""
     for name, value in scope["headers"]:
@@ -100,16 +122,21 @@ def refused_without_the_token(scope: Scope, token: str | None) -> JSONResponse |
 
 
 def refused_at_the_door(
-    scope: Scope, allowed_hosts: frozenset[str], max_body_bytes: int, token: str | None
+    scope: Scope,
+    allowed_hosts: frozenset[str],
+    max_body_bytes: int,
+    token: str | None,
+    any_address: bool = False,
 ) -> JSONResponse | None:
     """The refusal a request gets before any part of the app runs; None for one that goes in.
 
-    A foreign `Host` is refused first, whatever the body. Then a request under
-    `/api` that carries no valid caller token, whose body is never read.
-    Then a body that declares more bytes than allowed, which is never read
-    either.
+    A foreign `Host` is refused first, whatever the body: one that is neither
+    listed nor, under the wildcard bind, an address (`host_admitted`). Then a
+    request under `/api` that carries no valid caller token, whose body is
+    never read. Then a body that declares more bytes than allowed, which is
+    never read either.
     """
-    if hostname(scope) not in allowed_hosts:
+    if not host_admitted(hostname(scope), allowed_hosts, any_address):
         return error_response(400, "INVALID_HOST", INVALID_HOST_MESSAGE)
     unopened = refused_without_the_token(scope, token)
     if unopened is not None:
@@ -138,6 +165,11 @@ class Hardening:
     The token is read off `holder` at each request, so it is the one the last
     start-up read; until there is one, every request under `/api` is refused.
 
+    Under the wildcard bind (`any_address`, set once at start-up from the
+    settings) the door also admits a `Host` that is an address, since the
+    owner's devices reach the machine by one; a name goes in only when it is
+    listed, on every bind.
+
     The declared size is refused here and not by FastAPI's `max_body_size` on
     the app: that limit answers from outside this layer, with a plain-text
     413 that has neither the envelope nor the security headers.
@@ -149,11 +181,14 @@ class Hardening:
         allowed_hosts: tuple[str, ...],
         max_body_bytes: int,
         holder: TokenHolder,
+        *,
+        any_address: bool = False,
     ) -> None:
         self.app = app
         self.allowed_hosts = frozenset(host.lower() for host in allowed_hosts)
         self.max_body_bytes = max_body_bytes
         self.holder = holder
+        self.any_address = any_address
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -174,7 +209,11 @@ class Hardening:
 
         try:
             refused = refused_at_the_door(
-                scope, self.allowed_hosts, self.max_body_bytes, self.holder.token
+                scope,
+                self.allowed_hosts,
+                self.max_body_bytes,
+                self.holder.token,
+                self.any_address,
             )
             if refused is None:
                 await self.app(scope, receive, send_hardened)

@@ -49,7 +49,7 @@ class Reading:
 
 @dataclass(frozen=True, slots=True)
 class Source:
-    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a form that says whether its episodes are conversations or documents, a folder read into a reading, and what ties a journal to one folder."""
+    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a form that says whether its episodes are conversations or documents, a folder read into a reading, what ties a journal to one folder, and the account that made an export, or that it has none."""
 
     id: str
     label: str
@@ -57,6 +57,7 @@ class Source:
     read: Callable[[Path, IngestSettings], "Reading"]
     fingerprint: Callable[[Path, "Reading"], str]
     form: str = "conversation"
+    instance: Callable[[Path, "Export"], str | None] | None = None
 
     def __post_init__(self) -> None:
         # A source is the project's own code, so a bad one is refused as it is built.
