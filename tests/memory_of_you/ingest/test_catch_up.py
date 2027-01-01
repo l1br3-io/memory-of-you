@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -11,10 +12,17 @@ from pathlib import Path
 import pytest
 
 from memory_of_you.ingest import IngestError, IngestSettings, open_journal
+from memory_of_you.ingest.catch_up import Uncovered, split_chat
 from memory_of_you.ingest.episodes import EPISODE_NAMESPACE, EpisodePlan, plan_chat
 from memory_of_you.ingest.journal import Journal, read_journal
 from memory_of_you.ingest.sources import TELEGRAM, telegram_instance
-from memory_of_you.telegram_export import Chat, ChatKind, load_export
+from memory_of_you.telegram_export import (
+    Chat,
+    ChatKind,
+    Message,
+    MessageKind,
+    load_export,
+)
 from tests.memory_of_you.fakes.source import SAMPLE
 from tests.memory_of_you.telegram_export import fixtures
 
@@ -739,3 +747,79 @@ def test_read_journal_refuses_a_journal_that_was_never_migrated(tmp_path):
         read_journal(settings, instance="user7")
 
     assert refused.value.code == "CATCH_UP_UNSUPPORTED"
+
+
+# ---- A chat is split into what is new ----
+
+
+def entry(message_id: int) -> Message:
+    """A timed message of one id: `split_chat` reads ids alone."""
+    return Message(
+        chat_id=123,
+        id=message_id,
+        at=AT,
+        kind=MessageKind.MESSAGE,
+        sender_id="user7",
+        sender="Anna",
+        is_mine=False,
+        text="x",
+        reply_to=None,
+        edited_at=None,
+        forwarded_from=None,
+        media_type=None,
+    )
+
+
+def split(ids: list[int], covered: dict[int, int]) -> Uncovered:
+    """The stream of `ids` split against `covered`."""
+    return split_chat([entry(id_) for id_ in ids], Counter(covered))
+
+
+def starts_of(uncovered: Uncovered) -> list[tuple[int, tuple[int, ...]]]:
+    """Each run as its start ordinal and its ids, in order."""
+    return [
+        (run.start, tuple(message.id for message in run.messages))
+        for run in uncovered.runs
+    ]
+
+
+def test_a_stretch_at_the_start_in_the_middle_and_at_the_end():
+    assert starts_of(split([1, 2, 3], {3: 1})) == [(0, (1, 2))]
+    assert starts_of(split([1, 2, 3], {1: 1, 3: 1})) == [(1, (2,))]
+    assert starts_of(split([1, 2, 3], {1: 1})) == [(1, (2, 3))]
+
+
+def test_two_stretches_come_back_in_order_with_their_ordinals():
+    uncovered = split([1, 2, 3, 4, 5], {2: 1, 4: 1})
+
+    assert starts_of(uncovered) == [(0, (1,)), (2, (3,)), (4, (5,))]
+    assert (uncovered.covered_here, uncovered.gone) == (2, 0)
+
+
+def test_a_chat_with_nothing_new_and_a_chat_all_new():
+    assert split([1, 2, 3], {1: 1, 2: 1, 3: 1}).runs == ()
+    assert starts_of(split([1, 2, 3], {})) == [(0, (1, 2, 3))]
+
+
+def test_a_covered_id_the_export_holds_three_times_leaves_two_to_add():
+    assert starts_of(split([5, 5, 5], {5: 1})) == [(1, (5, 5))]
+    assert starts_of(split([5, 5, 5], {5: 2})) == [(2, (5,))]
+    assert split([5, 5, 5], {5: 3}).runs == ()
+
+
+def test_gone_and_covered_here():
+    uncovered = split([1], {9: 2})
+
+    assert (uncovered.covered_here, uncovered.gone) == (0, 2)
+    assert starts_of(uncovered) == [(0, (1,))]
+    # A repeated id covered once leaves the second occurrence new, counted once.
+    repeated = split([7, 7], {7: 1})
+    assert (repeated.covered_here, repeated.gone) == (1, 0)
+
+
+def test_the_counter_given_is_not_changed():
+    covered = Counter({1: 1, 2: 1})
+
+    split([2, 3], covered)
+
+    assert covered == Counter({1: 1, 2: 1})
