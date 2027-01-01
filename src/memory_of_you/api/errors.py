@@ -31,6 +31,10 @@ SPEECH_NOT_CONFIGURED_MESSAGE = (
     "Speech recognition is not set up. The server log says what is missing."
 )
 SPEECH_FAILED_MESSAGE = "Speech recognition failed. The server log says why."
+TTS_NOT_CONFIGURED_MESSAGE = (
+    "Reading aloud is not set up. The server log says what is missing."
+)
+TTS_FAILED_MESSAGE = "Reading aloud failed. The server log says why."
 
 
 class ApiError(Exception):

@@ -20,7 +20,9 @@ from memory_of_you.ask import Answer
 from memory_of_you.graph import CloudCompleter, GraphError, GraphHealth, GraphSettings
 from memory_of_you.ollama import check_ollama
 from memory_of_you.settings import AppSettings, ensure_data_dir
+from memory_of_you.tts.settings import TtsHealth
 from tests.memory_of_you.fakes.graph import FakeGraph
+from tests.memory_of_you.fakes.tts import FakeSynthesizer
 
 BASE_URL = "http://127.0.0.1"
 VERSION_PATH = "/api/version"
@@ -160,6 +162,16 @@ def no_recognizer(settings) -> object:
     raise AssertionError("the recognizer was built")
 
 
+class NoSynthesizer(FakeSynthesizer):
+    """The synthesizer of an app no test of this area calls: a call fails that test, as `no_engine`'s does, while health reads it as OFF."""
+
+    def __init__(self) -> None:
+        super().__init__(health=TtsHealth("OFF", ("model", "tokens", "lexicon")))
+
+    async def synthesize(self, text: str) -> bytes:
+        raise AssertionError("the synthesizer was called")
+
+
 class ScriptedEngine:
     """The engine as a test scripts it: records each question and the graph it was handed, then returns `outcome` or raises it.
 
@@ -206,6 +218,7 @@ class Api:
         self.ollama = FakeOllama()
         self.engine = no_engine  # a test sets its own before `serving`
         self.recognizer = no_recognizer  # a test sets its own before `serving`
+        self.synthesizer: FakeSynthesizer = NoSynthesizer()  # a test sets its own
         self.cloud: CloudCompleter | None = None  # left out, the app builds one
         self.clock = Clock()  # what every app built here tells its tickets the time by
 
@@ -260,6 +273,7 @@ class Api:
             check_ollama=self.ollama.check,
             cloud=self.cloud,
             recognizer=self.recognizer,
+            synthesizer=self.synthesizer,
         )
         app.state.tickets.clock = self.clock
         return app
