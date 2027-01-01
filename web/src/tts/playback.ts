@@ -33,20 +33,20 @@ export function playBlob(
     URL.revokeObjectURL(url)
   }
 
-  let settleStarted: (() => void) | null = null
-  let refuseStarted: ((reason: unknown) => void) | null = null
+  let settleStarted!: () => void
+  let refuseStarted!: (reason: unknown) => void
   const started = new Promise<void>((resolve, reject) => {
     settleStarted = resolve
     refuseStarted = reject
   })
-  let settleDone: (() => void) | null = null
+  let settleDone!: () => void
   const done = new Promise<void>((resolve) => {
     settleDone = resolve
   })
 
   const end = () => {
     revoke()
-    settleDone?.()
+    settleDone()
   }
   // On the element, and not on the document: the event does not bubble.
   audio.addEventListener('ended', end)
@@ -55,14 +55,14 @@ export function playBlob(
   if (playing === undefined) {
     // No promise came back, so nothing can refuse: the play is taken as
     // started, as Behaviour 13 says.
-    settleStarted?.()
+    settleStarted()
   } else {
     playing.then(
-      () => settleStarted?.(),
+      () => settleStarted(),
       (reason: unknown) => {
         revoke()
-        settleDone?.()
-        refuseStarted?.(reason)
+        settleDone()
+        refuseStarted(reason)
       },
     )
   }
@@ -76,4 +76,5 @@ export function playBlob(
       end()
     },
   }
+
 }

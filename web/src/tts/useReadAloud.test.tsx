@@ -128,7 +128,7 @@ describe('useReadAloud', () => {
   test('an audio result plays the blob, and the state is playing when started settles', async () => {
     const { post, resolve } = heldPost()
     const player = new FakePlayer()
-    const play = vi.fn(() => player)
+    const play = vi.fn((_blob: Blob) => player)
     const hook = aHook({ post, play })
     act(() => {
       hook.result.current.toggle(TEXT)
