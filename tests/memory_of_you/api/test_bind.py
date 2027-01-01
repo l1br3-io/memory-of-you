@@ -1,13 +1,16 @@
-"""Tests for the premises `remote-access` stands on: the wildcard bind makes no name lookup (the guard, installed before the bind, would refuse one), and what reads an address, the door's `hostname()` and the test client included."""
+"""Tests for the premises `remote-access` stands on (the wildcard bind makes no name lookup, the guard, installed before the bind, would refuse one; and what reads an address, the door's `hostname()` and the test client included), and for the recipes `just serve` and `just link` as the justfile holds them."""
 
 import asyncio
 import asyncio.base_events
 import ipaddress
+import re
 import socket
+from pathlib import Path
 
 import pytest
 
 from memory_of_you.api.middleware import hostname
+from memory_of_you.api.settings import SERVE_HOSTS
 from memory_of_you.guard import host_is_allowed
 from tests.memory_of_you.api.conftest import envelope
 from tests.memory_of_you.test_guard import OLLAMA_HOST
@@ -182,3 +185,80 @@ def test_the_test_client_sends_an_address_host_as_given_and_the_default_door_ref
     assert local.status_code == 200
     assert by_address.status_code == 400
     assert envelope(by_address)["code"] == "INVALID_HOST"
+
+
+# ---- The recipes: what `just serve` admits, and `just link` ----
+# Read as text, as `test_open_page.py` reads the justfile: no test runs a
+# recipe, so the recipes themselves are the owner's walk.
+
+ROOT = Path(__file__).resolve().parents[3]
+# The first body line of `serve`: one line of the shell, as just runs each
+# line of a recipe in a shell of its own.
+THE_CASE = re.compile(
+    r'    case "\{\{host\}\}" in (?P<alternatives>[^ )]+)\) ;; \*\) (?P<refusal>.+)'
+)
+THE_REFUSAL = (
+    "echo \"just serve: '{{host}}' is not one of 127.0.0.1, localhost, ::1 "
+    'and 0.0.0.0 (just open and just link need the server on loopback)." '
+    ">&2; exit 1 ;; esac"
+)
+THE_UVICORN = (
+    "    MOY_SERVE_HOST={{host}} uv run uvicorn memory_of_you.api.app:app "
+    "--host {{host}} --port {{port}}"
+)
+
+
+def recipe_of(name: str) -> list[str]:
+    """The lines of the justfile's recipe `name`, from its head to the line before the next recipe or comment."""
+    lines = (ROOT / "justfile").read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(f"{name} "))
+    end = start + 1
+    while end < len(lines) and (lines[end].startswith(" ") or not lines[end]):
+        end += 1
+    return [line for line in lines[start:end] if line]
+
+
+def the_case() -> re.Match:
+    """The `serve` recipe's first body line, matched against `THE_CASE`; the recipe has a head and two lines, and nothing else."""
+    head, case, uvicorn = recipe_of("serve")
+    assert head == "serve host='127.0.0.1' port='8000':"
+    assert uvicorn == THE_UVICORN
+    matched = THE_CASE.fullmatch(case)
+    assert matched is not None
+    return matched
+
+
+def test_just_serve_admits_exactly_the_serve_hosts_in_their_order():
+    assert tuple(the_case()["alternatives"].split("|")) == SERVE_HOSTS
+
+
+def test_just_serve_refuses_any_other_host_in_one_line_naming_the_same_hosts():
+    refusal = the_case()["refusal"]
+
+    assert refusal == THE_REFUSAL
+    # The line the owner reads names the hosts the shell refuses, in order.
+    listed = refusal.split(" is not one of ")[1].split(" (")[0]
+    assert listed == ", ".join(SERVE_HOSTS[:-1]) + " and " + SERVE_HOSTS[-1]
+
+
+def test_just_serve_hands_its_host_to_the_app_beside_telling_uvicorn():
+    # Set on the uvicorn line itself: each line of a recipe runs in a shell
+    # of its own, so a variable set on another line would not reach it.
+    assert recipe_of("serve")[2] == THE_UVICORN
+    assert THE_UVICORN.startswith("    MOY_SERVE_HOST={{host}} uv run uvicorn ")
+    assert "--host {{host}} --port {{port}}" in THE_UVICORN
+
+
+def test_just_link_runs_moy_open_with_the_address_and_the_port_and_nothing_else():
+    assert recipe_of("link") == [
+        "link address port='8000':",
+        "    uv run moy-open --link {{address}} --port {{port}}",
+    ]
+
+
+@pytest.mark.parametrize("name", ["serve", "link"])
+def test_each_recipe_has_a_comment_above_it(name):
+    lines = (ROOT / "justfile").read_text().splitlines()
+    head = next(i for i, line in enumerate(lines) if line.startswith(f"{name} "))
+
+    assert lines[head - 1].startswith("# ")
