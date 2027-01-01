@@ -6,6 +6,7 @@ import { QuestionForm } from './components/QuestionForm'
 import { RefusalView } from './components/RefusalView'
 import { StatusBanner, type Status } from './components/StatusBanner'
 import { openSession, sessionAtLoad, type Session } from './session'
+import type { Capture } from './speech/dictation'
 import type {
   AnswerBody,
   AskResult,
@@ -64,7 +65,12 @@ function cloudOf(result: HealthResult): ReadyCloud | null {
   return cloud.state === 'READY' ? { model: cloud.model, host: cloud.host } : null
 }
 
-export default function App() {
+// The capture of the form's dictation: the browser's own, or a fake of the tests.
+interface AppProps {
+  capture?: Capture
+}
+
+export default function App({ capture }: AppProps) {
   // Known at the first render, and without a request: with a ticket in the
   // address the page is opening; with a token in the tab, it is open.
   const [access, setAccess] = useState<Access>(sessionAtLoad)
@@ -73,6 +79,8 @@ export default function App() {
   // The cloud as the last read of health said it: ready, and then the form
   // shows its box, or nothing. Known only once the page is open.
   const [cloud, setCloud] = useState<ReadyCloud | null>(null)
+  // Speech as the last read of health said it: true only for READY.
+  const [speechReady, setSpeechReady] = useState(false)
   // Whether the answer can be read aloud, from the same read of health.
   const [ttsReady, setTtsReady] = useState(false)
   // Each submission takes a number. A reply is shown only while its number is
@@ -100,15 +108,18 @@ export default function App() {
   // box, there when the reply says the cloud is ready and not otherwise.
   function readHealth() {
     void checkHealth().then((health) => {
-      if (unauthorized(health)) return setAccess('locked')
-      setBanner(bannerOf(health))
-      setCloud(cloudOf(health))
-      // The reading: its files are there, or they were and the last run
-      // failed, whose next press tries again; anything else leaves it out.
-      setTtsReady(
-        health.kind === 'health' &&
-          (health.health.tts?.state === 'READY' || health.health.tts?.state === 'FAILED'),
-      )
+      if (unauthorized(health)) setAccess('locked')
+      else {
+        setBanner(bannerOf(health))
+        setCloud(cloudOf(health))
+        setSpeechReady(health.kind === 'health' && health.health.speech?.state === 'READY')
+        // The reading: its files are there, or they were and the last run
+        // failed, whose next press tries again; anything else leaves it out.
+        setTtsReady(
+          health.kind === 'health' &&
+            (health.health.tts?.state === 'READY' || health.health.tts?.state === 'FAILED'),
+        )
+      }
     })
   }
 
@@ -159,6 +170,8 @@ export default function App() {
           <QuestionForm
             asking={asking}
             cloud={cloud}
+            speechReady={speechReady}
+            capture={capture}
             onSubmit={(question, useCloud) => {
               void ask(question, useCloud)
             }}

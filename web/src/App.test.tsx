@@ -22,6 +22,7 @@ import {
   LOCAL,
   QUESTION,
   REFUSALS,
+  SPEECH_READY,
   TOKEN,
   TOKEN_GRANTED,
   UNAUTHORIZED,
@@ -31,6 +32,7 @@ import {
   refused,
   stubFetch,
 } from './testing/server'
+import type { Capture, Recorder } from './speech/dictation'
 
 const THREE_SOURCES = {
   status: 'ANSWERED',
@@ -533,7 +535,108 @@ describe('the reply', () => {
     expect(await screen.findByText('The second answer.')).toBeVisible()
   })
 
-  test('a slow reply to an older question is ignored once a newer one was asked', async () => {
+  // ---- Dictation ----
+
+
+class FakeRecorder implements Recorder {
+  stopped = 0
+  private readonly recording: Blob
+
+  constructor(recording: Blob) {
+    this.recording = recording
+  }
+
+  stop(): Promise<Blob> {
+    this.stopped += 1
+    return Promise.resolve(this.recording)
+  }
+}
+
+function fakeCapture(): { capture: Capture; recorder: FakeRecorder } {
+  const recorder = new FakeRecorder(new Blob([new Uint8Array(46)], { type: 'audio/wav' }))
+  return { capture: vi.fn(() => Promise.resolve(recorder)), recorder }
+}
+
+describe('the microphone on the page', () => {
+  test('speech READY puts the button on the page', async () => {
+    stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'a draft' }),
+    )
+    render(<App />)
+
+    expect(await screen.findByRole('button', { name: 'Dictate' })).toBeEnabled()
+  })
+
+  test('the button is not on the page while health says OFF', async () => {
+    const fetchMock = stubFetch(apiFor(() => jsonResponse({ text: 'a draft' })))
+    render(<App />)
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('the button is not on the page when the reply carries no speech, as an older server does not', async () => {
+    const older = { ...HEALTH_OK }
+    delete (older as Record<string, unknown>).speech
+    const fetchMock = stubFetch((path) => jsonResponse(path === '/api/health' ? older : { text: 'a draft' }))
+    render(<App />)
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('a health check that cannot reach the backend keeps the button off', async () => {
+    stubFetch((path) =>
+      path === '/api/health' ? Promise.reject(new TypeError('Failed to fetch')) : jsonResponse({ text: 'a draft' }),
+    )
+    render(<App />)
+
+    expect(await screen.findByRole('alert')).toBeVisible()
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('a press dictates, a second stops it, and the draft lands in the field with no question asked', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'a spoken question' }),
+    )
+    const { capture, recorder } = fakeCapture()
+    render(<App capture={capture} />)
+
+    const button = await screen.findByRole('button', { name: 'Dictate' })
+    fireEvent.click(button)
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled()
+
+    await act(async () => {})
+    fireEvent.click(screen.getByRole('button', { name: 'Stop dictating' }))
+
+    const field = screen.getByRole('textbox', { name: LABEL })
+    await waitFor(() => expect(field).toHaveValue('a spoken question'))
+    expect(field).toHaveFocus()
+    expect(recorder.stopped).toBe(1)
+    const asks = fetchMock.mock.calls.filter(([path]) => path === '/api/answers')
+    expect(asks).toEqual([])
+  })
+
+  test('a press in a browser that has no microphone is said in words, and sends nothing', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'never' }),
+    )
+    render(<App />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(
+      'This page cannot reach a microphone over plain HTTP. Open it through localhost or HTTPS.',
+    )
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/transcriptions')).toEqual([])
+  })
+})
+
+test('a slow reply to an older question is ignored once a newer one was asked', async () => {
     const first = deferred<Response>()
     const second = deferred<Response>()
     let asks = 0

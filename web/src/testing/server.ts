@@ -21,12 +21,16 @@ export const CLOUD_NOT_READY = {
   missing: ['key'],
 }
 export const CLOUD_READY = { state: 'READY', model: 'cloud-model', host: 'cloud.example', missing: [] }
+// Speech as health reports it, the two shapes the tests use.
+export const SPEECH_OFF = { state: 'OFF', language: null }
+export const SPEECH_READY = { state: 'READY', language: null }
 export const HEALTH_OK = {
   status: 'OK',
   version: '0.1.0',
   ollama: { state: 'REACHABLE', missingModels: [] },
   graph: { state: 'READY', storageForm: 'file' },
   cloud: CLOUD_OFF,
+  speech: SPEECH_OFF,
 }
 export const REFUSALS = [
   ['NOT_IN_HISTORY', 'Your history does not contain an answer to this.'],

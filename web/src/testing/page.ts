@@ -62,6 +62,26 @@ export async function expectFocusOnResult(): Promise<void> {
   await waitFor(() => expect(resultRegion()).toHaveFocus())
 }
 
+// The microphone button, by the three names a press can give it.
+export const DICTATE = 'Dictate'
+export const CANCEL = 'Cancel'
+export const STOP_DICTATING = 'Stop dictating'
+export const MICROPHONE_NAMES = [DICTATE, CANCEL, STOP_DICTATING]
+
+// The microphone button, whatever a press has named it just now.
+export function theMicrophone(): HTMLButtonElement {
+  return screen.getByRole('button', { name: (name) => MICROPHONE_NAMES.includes(name) })
+}
+
+// One press of the microphone: the test reads the name back to see what the
+// page says the press will do.
+export function pressTheMicrophone(): string {
+  const button = theMicrophone()
+  const name = button.textContent ?? button.getAttribute('aria-label') ?? ''
+  fireEvent.click(button)
+  return name
+}
+
 export function ask(question = QUESTION): void {
   const field = screen.getByRole<HTMLInputElement>('textbox', { name: LABEL })
   fireEvent.change(field, { target: { value: question } })

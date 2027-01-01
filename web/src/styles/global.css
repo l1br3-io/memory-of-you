@@ -270,6 +270,39 @@ h2 {
   border-color: var(--color-warning);
 }
 
+/* The row of the form's actions: Ask, and the microphone beside it when
+   speech is ready. */
+.question-actions {
+  grid-column: 2;
+  display: flex;
+  gap: var(--space-8);
+}
+
+/* The microphone: a square of the surface colour, its icon drawn in the
+   current colour, and its disabled state as every button's. */
+.question-form button.microphone-button {
+  padding: var(--space-8);
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.question-form button.microphone-button svg {
+  display: block;
+  width: var(--space-24);
+  height: var(--space-24);
+  fill: currentColor;
+}
+
+.question-form button.microphone-button:disabled {
+  color: var(--color-text-muted);
+  background-color: var(--color-page);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
 /* The reading aloud: the press beside the answer's text, and its one
    sentence, said where the press can be found again. */
 .read-aloud {
