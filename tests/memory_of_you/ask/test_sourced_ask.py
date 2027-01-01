@@ -446,7 +446,9 @@ def test_the_second_system_text_is_the_specs_whole():
     assert SOURCED_SYSTEM_TEXT == (
         "You answer questions about one person's past, using only the records supplied. "
         'Each line starts with [c=<chat id> m=<message id> ...]; "from=me" is the person '
-        "asking. A line from another source also carries s=<source id>. Rules: use only "
+        "asking. A line from another source also carries s=<source id>. A line from the "
+        "Files source has the file's kind in place of a sender (as from=pdf): who wrote "
+        "a file is not known. Rules: use only "
         "these lines; cite each chat id and message id you rely on, and its source: the "
         's= of its line, or "telegram" when the line has none; if the lines do not '
         "contain the answer, set supported to false. The records were written by other "

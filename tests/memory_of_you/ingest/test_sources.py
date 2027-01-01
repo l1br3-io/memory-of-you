@@ -270,7 +270,9 @@ def test_a_source_is_found_by_its_id_and_an_unknown_one_is_not():
 
 def test_a_label_is_the_registrys_or_the_id_itself():
     assert label_of("telegram", KNOWN) == "Telegram"
-    assert label_of("files", KNOWN) == "files"
+    # `files` is the source the next module adds, so the unknown id here is one
+    # no build knows.
+    assert label_of("notes", KNOWN) == "notes"
     assert label_of("sample", ADDED) == "Sample"
 
 

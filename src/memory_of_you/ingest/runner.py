@@ -8,7 +8,7 @@ from memory_of_you.graph import EpisodeInput, Graph, GraphError, GraphHealth
 from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
 from memory_of_you.ingest.journal import IngestError, Journal, open_journal
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.source import Source
+from memory_of_you.ingest.source import Account, Source
 from memory_of_you.ingest.sources import TELEGRAM
 from memory_of_you.telegram_export import Export
 from memory_of_you.telegram_export.model import Conversation
@@ -33,8 +33,10 @@ class IngestReport:
     storage_form: str  # "file", "directory" or "none"
     owner_known: bool
     was_dry_run: bool
+    # What the reading did not place; Telegram's is empty, and prints nothing.
+    account: Account = field(default_factory=Account)
     # The messages in the episodes marked done; kept out of comparisons and of the repr.
-    _done_messages: int = field(compare=False, repr=False)
+    _done_messages: int = field(compare=False, repr=False, default=0)
 
     def ingested_messages(self) -> int:
         """How many parsed messages sit in episodes marked done."""
@@ -57,7 +59,7 @@ async def run_ingest(
     export = reading.export
     planned = _plan(export, settings, source)
     if dry_run:
-        return _dry_report(export, planned)
+        return _dry_report(export, planned, reading.account)
     _check_plan(export, planned)
     with open_journal(
         settings, source.fingerprint(export_dir, reading), source.id
@@ -66,7 +68,9 @@ async def run_ingest(
         if retry_failed:
             journal.reset_failed()
         await _write(planned, journal, graph, settings.max_attempts)
-        return _real_report(export, planned, journal, await graph.health())
+        return _real_report(
+            export, planned, journal, await graph.health(), reading.account
+        )
 
 
 def _plan(
@@ -139,13 +143,16 @@ def _episode(plan: EpisodePlan) -> EpisodeInput:
         plan.body,
         plan.source_description,
         plan.reference_time,
+        form=plan.form,
     )
 
 
 def _dry_report(
-    export: Export, planned: Sequence[tuple[Conversation, list[EpisodePlan]]]
+    export: Export,
+    planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
+    account: Account,
 ) -> IngestReport:
-    """What a dry run reports: every chat with its parsed and episode counts, and nothing done or written."""
+    """What a dry run reports: every chat with its parsed and episode counts, the reading's account, and nothing done or written."""
     return IngestReport(
         chats=tuple(
             ChatProgress(
@@ -164,6 +171,7 @@ def _dry_report(
         storage_form="none",
         owner_known=export.owner_id is not None,
         was_dry_run=True,
+        account=account,
         _done_messages=0,
     )
 
@@ -173,6 +181,7 @@ def _real_report(
     planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     journal: Journal,
     health: GraphHealth,
+    account: Account,
 ) -> IngestReport:
     """What a real run reports, read from the journal: each chat's done and failed episodes, and whether every parsed message sits in a done episode."""
     done_messages = journal.done_messages()
@@ -194,5 +203,6 @@ def _real_report(
         storage_form=health.storage_form,
         owner_known=export.owner_id is not None,
         was_dry_run=False,
+        account=account,
         _done_messages=ingested,
     )

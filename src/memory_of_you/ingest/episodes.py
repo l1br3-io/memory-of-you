@@ -82,6 +82,7 @@ class EpisodePlan:
     reference_time: datetime  # timezone-aware UTC
     source_description: str  # "<title> <chat_id>"
     source: str = TELEGRAM_ID
+    form: str = "conversation"  # "conversation" or "document"; the source's
 
 
 def render_body(header: EpisodeHeader, messages: Sequence[Message]) -> str:
@@ -135,6 +136,9 @@ def plan_chat(
         TELEGRAM_ID if source is None else source.id,
         TELEGRAM_TITLE if source is None else source.title,
     )
+    # The form is the source's: Telegram's, when no source is given, is a
+    # conversation, as every episode of today is.
+    form = "conversation" if source is None else source.form
     header_line = _header(header)
     plans: list[EpisodePlan] = []
     episode: list[Message] = []
@@ -143,14 +147,14 @@ def plan_chat(
     for message in messages:
         line = _line(message, header.source)
         if episode and _closes(episode, length, line, message, settings):
-            plans.append(_plan(header, episode, planned))
+            plans.append(_plan(header, episode, planned, form))
             planned += len(episode)
             episode = []
             length = len(header_line)
         episode.append(message)
         length += len(line) + 1
     if episode:
-        plans.append(_plan(header, episode, planned))
+        plans.append(_plan(header, episode, planned, form))
     return plans
 
 
@@ -173,7 +177,7 @@ def _closes(
 
 
 def _plan(
-    header: EpisodeHeader, messages: list[Message], start_ordinal: int
+    header: EpisodeHeader, messages: list[Message], start_ordinal: int, form: str
 ) -> EpisodePlan:
     body = render_body(header, messages)
     name = f"{header.source}:{header.chat_id}#{start_ordinal}:{messages[0].id}-{messages[-1].id}"
@@ -190,6 +194,7 @@ def _plan(
         reference_time=_reference_time(messages),
         source_description=f"{header.title} {header.chat_id}",
         source=header.source,
+        form=form,
     )
 
 

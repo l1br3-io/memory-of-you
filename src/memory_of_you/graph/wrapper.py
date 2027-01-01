@@ -35,6 +35,9 @@ class EpisodeInput:
     body: str
     source_description: str
     reference_time: datetime  # timezone-aware UTC
+    # "conversation" or "document", as the source is; a conversation is stored
+    # as a message episode, a document as a text one.
+    form: str = "conversation"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +116,7 @@ class EmbeddedGraph:
                 episode_body=episode.body,
                 source_description=episode.source_description,
                 reference_time=episode.reference_time,
-                source=EpisodeType.message,
+                source=_episode_type(episode.form),
                 uuid=episode.uuid,
                 group_id=self._group_id,
             ),
@@ -214,6 +217,11 @@ class EmbeddedGraph:
 
     async def close(self) -> None:
         await self._graphiti.close()
+
+
+def _episode_type(form: str) -> EpisodeType:
+    """The Graphiti type a form is stored as: a conversation as a message episode, a document as a text one."""
+    return EpisodeType.message if form == "conversation" else EpisodeType.text
 
 
 async def _attempt[T](call: Awaitable[T], code: str, operation: str) -> T:

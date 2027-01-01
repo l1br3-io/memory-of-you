@@ -142,6 +142,25 @@ def test_add_episode_passes_the_episode_through_and_nothing_else(graph):
     )
 
 
+def test_a_document_episode_is_stored_as_text_and_the_default_as_message(graph):
+    # The default is pinned above, on EPISODE, whose form is conversation;
+    # this is the other form the pipeline carries, read from the fake's record.
+    wrapped, fake = graph
+    fake.answers["add_episode"] = stored()
+    document = EpisodeInput(
+        EPISODE.uuid,
+        EPISODE.name,
+        EPISODE.body,
+        EPISODE.source_description,
+        EPISODE.reference_time,
+        form="document",
+    )
+
+    asyncio.run(wrapped.add_episode(document))
+
+    assert fake.calls[0].kwargs["source"] == EpisodeType.text
+
+
 def test_the_group_id_comes_from_the_settings(tmp_path):
     fake = FakeGraphiti()
     settings = GraphSettings(data_dir=tmp_path, ollama_url=NO_OLLAMA, group_id="work")
