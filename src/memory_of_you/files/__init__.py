@@ -36,7 +36,21 @@ from memory_of_you.files.folder import Document, read_folder
 from memory_of_you.files.text_file import FileText, Skipped, read_file
 from memory_of_you.ingest.source import Characters
 
+
+# The source this module adds is built and held by the registry it joins
+# (`ingest/sources.py`), which imports this package's own submodules back; a
+# module-level import of it here would meet this package half-loaded, so
+# `FILES` is read from there when a caller asks for it.
+def __getattr__(name: str):
+    if name == "FILES":
+        from memory_of_you.ingest.sources import FILES as source
+
+        return source
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
+    "FILES",
     "KINDS",
     "PDF_SUFFIXES",
     "READER_VERSION",

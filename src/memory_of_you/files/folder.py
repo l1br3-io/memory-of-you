@@ -7,14 +7,20 @@ import unicodedata
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from memory_of_you.errors import MoyError
 from memory_of_you.files import KINDS, READER_VERSION, SKIPPED_REASONS
 from memory_of_you.files.text_file import FileText, Skipped, read_file, split
-from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.source import Account, Characters, Reading
 from memory_of_you.telegram_export import Export
 from memory_of_you.telegram_export.model import Message, MessageKind
+
+if TYPE_CHECKING:
+    # Annotations alone: importing a submodule of ingest here would run the
+    # ingest package while this one is still loading, and the registry that
+    # holds this source imports it back (SPEC-local-files.md, Task 10).
+    from memory_of_you.ingest.settings import IngestSettings
+    from memory_of_you.ingest.source import Reading
 
 # A file's id is the first six bytes of its path's digest, so at most fifteen digits.
 _ID_BYTES = 6
@@ -28,6 +34,11 @@ class Document:
     path: str  # relative to the folder, "/" between names, in NFC
     kind: str  # text, pdf, docx or pptx
 
+    @property
+    def name(self) -> str:
+        """What the pipeline reads where a conversation's name is: the file's path, which the header holds in the name's place."""
+        return self.path
+
 
 def _file_id(path: str) -> int:
     """The first six bytes of the SHA-256 of the path in NFC, as an integer; stable under a touch and a copy, moved by a rename."""
@@ -35,8 +46,12 @@ def _file_id(path: str) -> int:
     return int.from_bytes(digest[:_ID_BYTES], "big")
 
 
-def read_folder(folder: Path, settings: IngestSettings) -> Reading:
+def read_folder(folder: Path, settings: "IngestSettings") -> "Reading":
     """The folder's files as a reading: one conversation per file that gave text, its pieces numbered from one, each message without a time, its label the file's kind. A missing folder is `FILES_NOT_FOUND`, two names with one id `FILES_ID_CLASH`, and a folder holding more text than one run reads `FILES_TOO_LARGE`, all before anything is written."""
+    # Imported here, so this module imports no ingest while the packages load:
+    # the registry that holds this source imports this one back.
+    from memory_of_you.ingest.source import Account, Characters, Reading
+
     if not folder.is_dir():
         raise MoyError(
             "FILES_NOT_FOUND",
@@ -143,7 +158,7 @@ def _listed(folder: Path, skipped: dict[str, int]) -> list[str]:
 
 
 def _read(
-    rel: str, folder: Path, settings: IngestSettings, skipped: dict[str, int]
+    rel: str, folder: Path, settings: "IngestSettings", skipped: dict[str, int]
 ) -> tuple[Document | None, FileText | None]:
     """One entry, examined with `lstat` before anything is opened: a hidden name, a symbolic link, a file that is not regular, a name that breaks the header, a kind this build does not read and a file over the cap are counted and left where they lie; the rest is read by its kind, the bytes read once."""
     path = folder / Path(*rel.split("/"))

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from memory_of_you.files.fingerprint import folder_fingerprint
+from memory_of_you.files.folder import read_folder
 from memory_of_you.ingest.episodes import TELEGRAM_ID, TELEGRAM_TITLE
 from memory_of_you.ingest.journal import export_fingerprint
 from memory_of_you.ingest.settings import IngestSettings
@@ -22,6 +24,10 @@ def reading_fingerprint(folder: Path, reading: Reading) -> str:
 TELEGRAM = Source(
     TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, read_export, reading_fingerprint
 )
-# What the command line accepts. It holds Telegram alone until the module that
-# adds a second source.
-KNOWN: tuple[Source, ...] = (TELEGRAM,)
+# The source the files module adds, of form document (decision 12).
+FILES = Source(
+    "files", "Files", "File", read_folder, folder_fingerprint, form="document"
+)
+# What the command line accepts: Telegram, and the folder of files the files
+# module reads.
+KNOWN: tuple[Source, ...] = (TELEGRAM, FILES)

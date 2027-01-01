@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 
 from memory_of_you.errors import MoyError
+from memory_of_you.files import FILES, read_folder
+from memory_of_you.files.fingerprint import folder_fingerprint
 from memory_of_you.ingest import (
     KNOWN,
     TELEGRAM,
@@ -216,16 +218,19 @@ def test_a_label_that_is_no_line_is_refused(bad):
         source(label=bad)
 
 
-# ---- The one source this build knows ----
+# ---- The sources this build knows ----
 
 
-def test_telegram_is_the_source_this_build_knows_and_the_only_one():
+def test_telegram_and_files_are_the_sources_this_build_knows():
     assert TELEGRAM_ID == "telegram"
     assert TELEGRAM_TITLE == "Telegram chat"
     assert TELEGRAM == Source(
         TELEGRAM_ID, "Telegram", TELEGRAM_TITLE, read_export, reading_fingerprint
     )
-    assert KNOWN == (TELEGRAM,)
+    assert FILES == Source(
+        "files", "Files", "File", read_folder, folder_fingerprint, form="document"
+    )
+    assert KNOWN == (TELEGRAM, FILES)
 
 
 def test_the_header_prefix_is_the_title_and_is_what_it_was():

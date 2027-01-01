@@ -4,9 +4,12 @@ import codecs
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.source import Characters
+if TYPE_CHECKING:
+    # Annotations alone: see folder.py for why this is not a module import.
+    from memory_of_you.ingest.settings import IngestSettings
+    from memory_of_you.ingest.source import Characters
 
 # The line breaks `_one_line` reads back, and the cut looks for.
 BREAK = re.compile(r"\r\n|\n|\r")
@@ -20,7 +23,7 @@ class FileText:
     """What one file gave, before it is cut into messages: its text, and every character of that text accounted for."""
 
     text: str  # a text file's decoded text; a document's paragraphs, a blank line between two
-    characters: Characters
+    characters: "Characters"
     not_placed: tuple[tuple[str, int], ...] = ()  # (what, characters)
     parts_not_read: tuple[tuple[str, int], ...] = ()  # (what, parts)
     notes: int = 0
@@ -34,7 +37,7 @@ class Skipped(Exception):
         self.reason = reason
 
 
-def read_file(path: Path, kind: str, settings: IngestSettings) -> FileText:
+def read_file(path: Path, kind: str, settings: "IngestSettings") -> FileText:
     """One file of a named kind, read whole or not at all: its text, with every character accounted for. Whatever stops it raises `Skipped`, outside the block that caught a library's error, so no name, no text and no exception travel with it. The bytes are read once, here."""
     if kind == _TEXT_KIND:
         return _read_text(path.read_bytes(), settings)
@@ -54,7 +57,7 @@ def read_file(path: Path, kind: str, settings: IngestSettings) -> FileText:
     raise Skipped("unknown kind")
 
 
-def _read_text(data: bytes, settings: IngestSettings) -> FileText:
+def _read_text(data: bytes, settings: "IngestSettings") -> FileText:
     """A text file's bytes as a `FileText`; `undecodable` when no codec names them, `too large` past the cap of characters."""
     text = _decode(data, settings.files_encoding)
     # Raised outside any except block, so nothing of the failure travels with it.
@@ -89,7 +92,7 @@ def _decode(data: bytes, fallback: str | None) -> str | None:
     return None if "\x00" in text else text
 
 
-def split(text: str, settings: IngestSettings) -> tuple[str, ...]:
+def split(text: str, settings: "IngestSettings") -> tuple[str, ...]:
     """The pieces: every paragraph of `text`, stripped, and a long one cut from its start into pieces of at most half the episode's characters. The pieces keep their inner whitespace and line breaks."""
     cap = settings.episode_max_chars // 2
     pieces: list[str] = []
@@ -98,8 +101,12 @@ def split(text: str, settings: IngestSettings) -> tuple[str, ...]:
     return tuple(pieces)
 
 
-def characters(text: str, pieces: tuple[str, ...]) -> Characters:
+def characters(text: str, pieces: tuple[str, ...]) -> "Characters":
     """Every character of `text` counted once: placed in a piece's text, its line breaks aside; a separator, every line-break character, wherever it sits; or whitespace, the rest. The three add up to the length of the text."""
+    # Imported here, so this module imports no ingest while the packages load:
+    # the registry that holds the files source imports this package back.
+    from memory_of_you.ingest.source import Characters
+
     separators = sum(len(found) for found in BREAK.findall(text))
     in_pieces = sum(len(piece) for piece in pieces)
     breaks_in_pieces = sum(
