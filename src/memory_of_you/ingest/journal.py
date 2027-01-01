@@ -1,7 +1,9 @@
 """The journal: one export's progress in SQLite, holding ids and hashes and nothing personal."""
 
+import json
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,7 +21,7 @@ if TYPE_CHECKING:
     # nothing of it is imported here while the program runs.
     from memory_of_you.ingest.sources import Conversation
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 # One run uses the journal at a time. A second one holding it is refused, not waited for.
 LOCK_WAIT_SECONDS = 0.2
 FINGERPRINT_KEY = "export_fingerprint"
@@ -29,6 +31,10 @@ LIMITS_KEY = "episode_limits"
 # The source whose episodes the journal holds. One graph holds every source, so the
 # journal alone keeps them apart.
 SOURCE_KEY = "source"
+
+# Marks a uuid `record_episodes` was asked about that no row holds, beside the
+# `None` a migrated row holds when it has no ids yet.
+_ABSENT = object()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -53,13 +59,14 @@ CREATE TABLE IF NOT EXISTS episodes (
     status TEXT NOT NULL CHECK (status IN ('pending', 'done', 'failed')),
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    message_ids TEXT
 );
 """
 
 
 class IngestError(MoyError):
-    """An error of an ingest run: `EXPORT_CHANGED`, `SOURCE_CHANGED`, `LIMITS_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE` or `OLLAMA_MODEL_MISSING`."""
+    """An error of an ingest run: `EXPORT_CHANGED`, `SOURCE_CHANGED`, `LIMITS_CHANGED`, `PLAN_UNRECONCILED`, `JOURNAL_UNAVAILABLE`, `OLLAMA_UNREACHABLE`, `OLLAMA_MODEL_MISSING`, `CATCH_UP_UNSUPPORTED`, `INSTANCE_CHANGED` or `EPISODE_COLLISION`."""
 
 
 def export_fingerprint(export_dir: Path, export: Export) -> str:
@@ -71,9 +78,12 @@ def export_fingerprint(export_dir: Path, export: Export) -> str:
 class Journal:
     """One export's progress: ids, hashes and states, never a text or a name. `close` releases it, and so does a `with` block."""
 
-    def __init__(self, connection: sqlite3.Connection, path: Path) -> None:
+    def __init__(
+        self, connection: sqlite3.Connection, path: Path, settings: IngestSettings
+    ) -> None:
         self._connection = connection
         self._path = path
+        self._settings = settings
 
     def record_chat(
         self, chat: "Conversation", parsed_messages: int, episodes: int
@@ -89,28 +99,52 @@ class Journal:
             )
 
     def record_episodes(self, plans: Sequence[EpisodePlan]) -> None:
-        """Every plan as pending, unless its uuid is already in the journal: that row is left exactly as it was."""
+        """Every plan as pending with its ids as JSON text, unless its uuid is already in the journal: that row is left exactly as it was, takes the plan's ids when it holds none, and stops the run `EPISODE_COLLISION` when it holds others. The check sits inside the insert's transaction, so a collision leaves nothing of the call recorded."""
         now = _now()
         with self._writing():
-            self._connection.executemany(
-                "INSERT OR IGNORE INTO episodes (uuid, chat_id, name, start_ordinal,"
-                " first_id, last_id, message_count, body_hash, status, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
-                [
-                    (
-                        plan.uuid,
-                        plan.chat_id,
-                        plan.name,
-                        plan.start_ordinal,
-                        plan.first_id,
-                        plan.last_id,
-                        plan.message_count,
-                        plan.body_hash,
-                        now,
+            held = {
+                uuid: None if ids is None else json.loads(ids)
+                for uuid, ids in self._connection.execute(
+                    "SELECT uuid, message_ids FROM episodes"
+                    f" WHERE uuid IN ({', '.join('?' * len(plans))})",
+                    [plan.uuid for plan in plans],
+                ).fetchall()
+            }
+            for plan in plans:
+                ids = list(plan.message_ids)
+                known = held.get(plan.uuid, _ABSENT)
+                if known is _ABSENT:
+                    self._connection.execute(
+                        "INSERT INTO episodes (uuid, chat_id, name, start_ordinal,"
+                        " first_id, last_id, message_count, body_hash, status,"
+                        " updated_at, message_ids)"
+                        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+                        (
+                            plan.uuid,
+                            plan.chat_id,
+                            plan.name,
+                            plan.start_ordinal,
+                            plan.first_id,
+                            plan.last_id,
+                            plan.message_count,
+                            plan.body_hash,
+                            now,
+                            json.dumps(ids),
+                        ),
                     )
-                    for plan in plans
-                ],
-            )
+                elif known is None:
+                    self._connection.execute(
+                        "UPDATE episodes SET message_ids = ? WHERE uuid = ?",
+                        (json.dumps(ids), plan.uuid),
+                    )
+                elif known != ids:
+                    raise IngestError(
+                        "EPISODE_COLLISION",
+                        "An episode this export would add has the name of one already"
+                        " in the graph",
+                        f"Remove {self._settings.journal_file}"
+                        f" and {self._settings.graph_file} to start over",
+                    )
 
     def mark_done(self, uuid: str) -> None:
         """One episode marked done, whatever went wrong with it before: every message of it is in the graph."""
@@ -149,6 +183,60 @@ class Journal:
         except sqlite3.Error as error:
             raise _unavailable(self._path) from error
         return dict(found)
+
+    def covered_ids(self) -> dict[int, Counter[int]]:
+        """Per chat, how many of each message id its done episodes hold; a journal that was never migrated holds none."""
+        if not self._holds_ids():
+            return {}
+        try:
+            rows = self._connection.execute(
+                "SELECT chat_id, message_ids FROM episodes WHERE status = 'done'"
+            ).fetchall()
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
+        coverage: dict[int, Counter[int]] = {}
+        for chat_id, ids in rows:
+            if ids is None:
+                continue
+            coverage.setdefault(int(chat_id), Counter()).update(json.loads(ids))
+        return coverage
+
+    def done_without_ids(self) -> int:
+        """How many done episodes hold no ids: every done row on a journal that was never migrated, else the rows whose `message_ids` is NULL."""
+        try:
+            found = self._connection.execute(
+                "SELECT COUNT(*) FROM episodes WHERE status = 'done'"
+                + (" AND message_ids IS NULL" if self._holds_ids() else "")
+            ).fetchone()
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
+        return int(found[0])
+
+    def forget_undone(self) -> None:
+        """Every episode row that is not done is removed; the done rows keep their status and their attempts."""
+        with self._writing():
+            self._connection.execute("DELETE FROM episodes WHERE status != 'done'")
+
+    def done_episodes(self, chat_ids: Collection[int]) -> int:
+        """How many done episodes belong to the chats named, counted from `episodes` each time."""
+        named = list(chat_ids)
+        try:
+            found = self._connection.execute(
+                "SELECT COUNT(*) FROM episodes WHERE status = 'done'"
+                f" AND chat_id IN ({', '.join(['?'] * len(named))})",
+                named,
+            ).fetchone()
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
+        return int(found[0])
+
+    def _holds_ids(self) -> bool:
+        """Whether the episodes table has the `message_ids` column: a journal that was never migrated has none."""
+        found = self._connection.execute(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('episodes')"
+            " WHERE name = 'message_ids')"
+        ).fetchone()
+        return bool(found[0])
 
     def states(self) -> dict[str, tuple[str, int]]:
         """The status and the attempt count of every episode, by uuid, read from `episodes` each time."""
@@ -221,6 +309,7 @@ def open_journal(
         connection = sqlite3.connect(path, timeout=LOCK_WAIT_SECONDS)
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(SCHEMA)
+        _migrate(connection)
         stored_source = _stored(connection, SOURCE_KEY)
         if stored_source is None and _holds_episodes(connection):
             # Older than the source row: only Telegram could have written it.
@@ -253,7 +342,60 @@ def open_journal(
         if connection is not None:
             connection.close()
         raise failure
-    return Journal(connection, path)
+    return Journal(connection, path, settings)
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    """A journal of the first schema gains `message_ids` and reads `schema_version` `"2"` after: one `ALTER TABLE` and one `UPDATE`, in one transaction, its rows untouched. The column is always appended last, so a journal made new and a migrated one list their columns in the same order."""
+    found = connection.execute(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('episodes')"
+        " WHERE name = 'message_ids')"
+    ).fetchone()
+    if found[0]:
+        return
+    with connection:
+        connection.execute("ALTER TABLE episodes ADD COLUMN message_ids TEXT")
+        connection.execute(
+            "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+            (SCHEMA_VERSION,),
+        )
+
+
+def read_journal(settings: IngestSettings, source: str = TELEGRAM_ID) -> Journal | None:
+    """The journal of `source`, opened only to read: `None` when no journal file is there, else a `Journal` on a connection opened `mode=ro`. It makes the checks that read only — another source's raises `SOURCE_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened `JOURNAL_UNAVAILABLE`. A method that writes raises `JOURNAL_UNAVAILABLE` on it, since SQLite refuses the write."""
+    from memory_of_you.ingest.sources import journal_file_for
+
+    path = journal_file_for(settings, source)
+    if not path.is_file():
+        return None
+    limits = _limits(settings)
+    failure = None
+    try:
+        connection = sqlite3.connect(
+            path.as_uri() + "?mode=ro", uri=True, timeout=LOCK_WAIT_SECONDS
+        )
+    except sqlite3.Error:
+        raise _unavailable(path) from None
+    try:
+        stored_source = _stored(connection, SOURCE_KEY)
+        if stored_source is None and _holds_episodes(connection):
+            # Older than the source row: only Telegram could have written it.
+            stored_source = TELEGRAM_ID
+        if stored_source is not None and stored_source != source:
+            failure = _other_source(source)
+        else:
+            stored_limits = _stored(connection, LIMITS_KEY)
+            if stored_limits is None and _holds_episodes(connection):
+                # Made before the limits were pinned, so it cannot say which it was written under.
+                failure = _other_limits(path, settings, source, None, limits)
+            elif stored_limits is not None and stored_limits != limits:
+                failure = _other_limits(path, settings, source, stored_limits, limits)
+    except sqlite3.Error as error:
+        raise _unavailable(path) from error
+    if failure is not None:
+        connection.close()
+        raise failure
+    return Journal(connection, path, settings)
 
 
 def _stored(connection: sqlite3.Connection, key: str) -> str | None:

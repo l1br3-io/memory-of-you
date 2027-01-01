@@ -382,7 +382,7 @@ def test_a_new_journal_writes_its_source_as_it_writes_the_fingerprint(tmp_path):
     assert written == {
         SOURCE_KEY: "telegram",
         FINGERPRINT_KEY: TELEGRAMS,
-        "schema_version": "1",
+        "schema_version": "2",
         LIMITS_KEY: LIMITS,
     }
 
@@ -473,6 +473,6 @@ def test_the_tables_are_as_they_were_and_chats_is_keyed_by_chat_id_alone(tmp_pat
     finally:
         reader.close()
 
-    assert SCHEMA_VERSION == "1"
+    assert SCHEMA_VERSION == "2"
     assert keys == [("chat_id", 1)]
-    assert version == ("1",)
+    assert version == ("2",)

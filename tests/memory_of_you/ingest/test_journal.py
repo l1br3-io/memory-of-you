@@ -115,6 +115,7 @@ def test_a_journal_has_the_tables_and_columns_of_the_spec(tmp_path):
         "attempts",
         "last_error",
         "updated_at",
+        "message_ids",
     ]
 
 
