@@ -40,6 +40,7 @@ def a_backup(tmp_path: Path, **edits) -> tuple[Path, dict]:
         "episodes": 3,
         "graph": "graph.rl",
         "journal": None,
+        "journals": [],
         "files": [
             {
                 "path": "graph.rl",
@@ -264,3 +265,46 @@ def test_a_link_in_the_backup_is_refused_in_place_of_the_file(tmp_path):
 
     assert error.code == "RESTORE_FILE"
     assert not (tmp_path / "into").exists()
+
+
+def test_a_manifest_without_the_journals_key_is_read_as_none_and_restores_as_before(
+    tmp_path,
+):
+    """A manifest written before Task 9 has no `journals` key: it is read as `[]` and restores as before."""
+    backup, _ = a_backup(tmp_path)
+    written = json.loads((backup / MANIFEST_NAME).read_text(encoding="utf-8"))
+    del written["journals"]
+    (backup / MANIFEST_NAME).write_text(json.dumps(written), encoding="utf-8")
+
+    read_back, _ = read(backup)
+
+    assert read_back["journals"] == []
+
+
+def test_a_manifest_whose_journals_are_not_a_list_of_paths_is_refused(tmp_path):
+    """`journals` is a list of relative paths or absent; anything else is not the shape the Contract names."""
+    for wrong in ("ingest-sample.db", [3], [None]):
+        backup, _ = a_backup(tmp_path, journals=wrong)
+        (backup / MANIFEST_NAME).write_text(
+            json.dumps(
+                {
+                    "format": 1,
+                    "made": "2026-12-27T13:48:00.123456+00:00",
+                    "versions": dict(VERSIONS),
+                    "episodes": 3,
+                    "graph": "graph.rl",
+                    "journal": None,
+                    "journals": wrong,
+                    "files": [
+                        {
+                            "path": "graph.rl",
+                            "bytes": len(FILE_BYTES),
+                            "sha256": hashlib.sha256(FILE_BYTES).hexdigest(),
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert refused(backup).code == "RESTORE_MANIFEST"

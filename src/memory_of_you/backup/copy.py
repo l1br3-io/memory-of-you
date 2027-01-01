@@ -38,6 +38,11 @@ from memory_of_you.ingest import IngestSettings
 # key, money.
 EXCLUDED_PATHS = ("api-token", "cloud-llm-key")
 
+# The name a journal of another source takes at the top of the data
+# directory, as `journal_file_for` names it: `ingest-<source id>.db`.
+JOURNAL_PREFIX = "ingest-"
+JOURNAL_SUFFIX = ".db"
+
 
 def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
     """Check the sources and the destination first, then copy, and name the copy a backup only after every pass has verified it.
@@ -55,10 +60,11 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
         journal_relative = _relative(settings, settings.journal_file)
         if not any(entry.path == journal_relative for entry in listing):
             journal_relative = None
+        others = other_journals(listing, journal_relative)
         doing = "checking the destination"
         _destination(settings, destination)
         doing = "counting the free space at the destination"
-        _space(destination, listing, journal_relative)
+        _space(destination, listing, _every_journal(journal_relative, others))
         destination = destination.resolve()
         partial = destination.with_name(destination.name + PARTIAL_SUFFIX)
         doing = "making the partial directory"
@@ -80,6 +86,13 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
         episodes = engine_pass(partial, listing, graph_relative)
         doing = "checking the journal copy"
         journal_pass(partial, listing, journal_relative)
+        for other in others:
+            journal_pass(
+                partial,
+                listing,
+                other,
+                message=_journal_message(other),
+            )
         doing = "reading the copy back"
         _read_back(partial, listing, digests)
         doing = "writing the manifest"
@@ -91,6 +104,7 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
             episodes,
             graph_relative,
             journal_relative,
+            others,
         )
     except BaseException as failure:  # noqa: BLE001
         if begun:
@@ -111,6 +125,30 @@ def make_backup(settings: IngestSettings, destination: Path) -> BackupReport:
 def _relative(settings: IngestSettings, file: Path) -> str:
     """A source file's path relative to the data directory, which the checks have already proven."""
     return file.resolve().relative_to(settings.data_dir.resolve()).as_posix()
+
+
+def other_journals(
+    listing: list[SourceFile], journal_relative: str | None
+) -> list[str]:
+    """The journals of the listing other than the configured one: files at the top of the data directory named `ingest-<source id>.db`, sorted."""
+    return sorted(
+        entry.path
+        for entry in listing
+        if "/" not in entry.path
+        and entry.path.startswith(JOURNAL_PREFIX)
+        and entry.path.endswith(JOURNAL_SUFFIX)
+        and entry.path != journal_relative
+    )
+
+
+def _every_journal(journal_relative: str | None, others: list[str]) -> list[str]:
+    """The configured journal first, then the others, for the space count."""
+    return ([journal_relative] if journal_relative is not None else []) + others
+
+
+def _journal_message(journal_relative: str) -> str:
+    """What a failing copy of another journal says: today's sentence with its file named."""
+    return f"The journal copy {journal_relative} does not pass SQLite's integrity check"
 
 
 def list_sources(settings: IngestSettings) -> list[SourceFile]:

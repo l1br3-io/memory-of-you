@@ -425,3 +425,85 @@ def test_when_the_modes_do_not_survive_one_line_warns(tmp_path, monkeypatch, cap
     assert err.count("\n") == 1
     assert "private modes" in err
     assert made.exists()
+
+
+def two_journals(tmp_path, monkeypatch) -> IngestSettings:
+    """A data directory holding `ingest.db` and `ingest-sample.db`, each a journal `open_journal` made, and a real graph of three episodes."""
+    from tests.memory_of_you.fakes.source import SAMPLE
+    from tests.memory_of_you.ingest.test_sources import made_by
+
+    settings = real_sources(tmp_path, with_journal=False)
+    made_by("telegram", settings)
+    made_by(SAMPLE.id, settings)
+    return settings
+
+
+def test_a_backup_of_two_journals_passes_each_and_lists_both(
+    tmp_path, monkeypatch, capsys
+):
+    """The first test of the area (Task 9): since Task 5 a data directory can hold `ingest-<source id>.db` beside `ingest.db`, and such a journal would travel unchecked and unnamed."""
+    settings = two_journals(tmp_path, monkeypatch)
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 0
+
+    made = destination(tmp_path)
+    manifest = manifest_of(made)
+    assert manifest["journal"] == "ingest.db"
+    assert manifest["journals"] == ["ingest-sample.db"]
+    for name in ("ingest.db", "ingest-sample.db"):
+        connection = sqlite3.connect(made / name)
+        try:
+            assert list(connection.execute("PRAGMA integrity_check")) == [("ok",)]
+        finally:
+            connection.close()
+    assert not drawn_check_directories(made)
+
+
+def test_another_journal_whose_copy_fails_the_check_is_exit_1_and_names_its_file(
+    tmp_path, monkeypatch, capsys
+):
+    """A journal of the listing, other than the configured one, fails the run as the first does: exit 1, nothing left behind, and the same sentence with its file named."""
+    settings = two_journals(tmp_path, monkeypatch)
+    real_copyfile = shutil.copyfile
+
+    def corrupts(source, target):
+        real_copyfile(source, target)
+        if (
+            any(part.startswith(".check-") for part in Path(target).parts)
+            and Path(source).name == "ingest-sample.db"
+        ):
+            with open(target, "r+b") as handle:
+                handle.write(b"not a database")
+
+    monkeypatch.setattr(verify_module.shutil, "copyfile", corrupts)
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 1
+
+    err = capsys.readouterr().err
+    assert "ingest-sample.db" in err
+    assert "integrity check" in err
+    assert not destination(tmp_path).exists()
+
+
+def test_a_second_journal_runs_in_a_drawn_private_directory_of_its_own(
+    tmp_path, monkeypatch
+):
+    """Each journal gets `journal_pass` in a drawn private directory of its own: two journals, two directories, both gone after."""
+    settings = two_journals(tmp_path, monkeypatch)
+    real_connect = sqlite3.connect
+    drawn: list[str] = []
+
+    def connect(database, *args, **kwargs):
+        directory = Path(database).parent
+        drawn.append(directory.name)
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(verify_module.sqlite3, "connect", connect)
+
+    assert backed_up(monkeypatch, tmp_path, settings, destination(tmp_path)) == 0
+
+    assert len(drawn) == 2
+    assert len(set(drawn)) == 2
+    assert all(name.startswith(".check-") for name in drawn)
+    assert not drawn_check_directories(destination(tmp_path))

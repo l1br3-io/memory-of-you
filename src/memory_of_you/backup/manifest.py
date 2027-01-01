@@ -122,6 +122,7 @@ def write_manifest(
     episodes: int,
     graph_relative: str,
     journal_relative: str | None,
+    journals: list[str] | None = None,
 ) -> BackupReport:
     """Write the manifest into the partial directory, then give the partial directory its name, durably.
 
@@ -140,6 +141,7 @@ def write_manifest(
         "episodes": episodes,
         "graph": graph_relative,
         "journal": journal_relative,
+        "journals": sorted(journals or []),
         "files": files,
     }
     target = partial / MANIFEST_NAME
@@ -253,6 +255,18 @@ def read_manifest(backup_dir: Path) -> dict:
             "The manifest is not the shape the Contract names",
             "Point `moy-restore` at a directory a backup made",
         )
+    # `journals` is absent from a manifest written before Task 9: it is read
+    # as `[]`, and a manifest that carries it wrongly is refused.
+    if "journals" in manifest and not (
+        isinstance(manifest["journals"], list)
+        and all(isinstance(path, str) for path in manifest["journals"])
+    ):
+        raise BackupError(
+            RESTORE_MANIFEST,
+            "The manifest's journals is not what the Contract's shape names",
+            "Point `moy-restore` at a directory a backup made",
+        )
+    manifest.setdefault("journals", [])
     for name, kinds in SHAPE:
         if not isinstance(manifest.get(name), kinds):
             raise BackupError(
@@ -347,6 +361,13 @@ def checked_files(backup_dir: Path, manifest: dict) -> list[ManifestFile]:
             raise BackupError(
                 RESTORE_MANIFEST,
                 f"The manifest's {role} is not among its files",
+                "The manifest does not describe the backup it travelled with",
+            )
+    for journal in manifest["journals"]:
+        if journal not in named:
+            raise BackupError(
+                RESTORE_MANIFEST,
+                "A journal of the manifest's journals is not among its files",
                 "The manifest does not describe the backup it travelled with",
             )
     for row in rows:

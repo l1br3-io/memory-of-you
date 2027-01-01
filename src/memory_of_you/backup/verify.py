@@ -75,11 +75,11 @@ def _second_copy_names(journal_relative: str) -> tuple[str, str, str]:
     return (journal_relative, f"{journal_relative}-wal", f"{journal_relative}-shm")
 
 
-def second_copy_bytes(listing: list, journal_relative: str | None) -> int:
-    """The bytes the journal pass copies a second time, so that the space count asks for them too."""
-    if journal_relative is None:
-        return 0
-    names = _second_copy_names(journal_relative)
+def second_copy_bytes(listing: list, journals: list[str]) -> int:
+    """The bytes the journal pass copies a second time for each journal, so that the space count asks for them too."""
+    names: set[str] = set()
+    for journal_relative in journals:
+        names.update(_second_copy_names(journal_relative))
     return sum(entry.bytes for entry in listing if entry.path in names)
 
 
@@ -88,6 +88,7 @@ def journal_pass(
     listing: list[SourceFile],
     journal_relative: str | None,
     code: str = VERIFY_FAILED,
+    message: str = "The journal copy does not pass SQLite's integrity check",
 ) -> None:
     """A copy of the journal copy, beside its `-wal` and `-shm` siblings when they travelled, answers exactly one row holding `ok`.
 
@@ -95,7 +96,9 @@ def journal_pass(
     Contract names, inside the partial directory, and that directory is
     removed after; the command's own copies are never opened by SQLite. A
     copy that fails is named after its file of the listing, not after the
-    check.
+    check. `message` is what a failing copy says: today's sentence for the
+    configured journal, and the same sentence with its file named for any
+    other.
     """
     if journal_relative is None:
         return
@@ -115,16 +118,8 @@ def journal_pass(
             finally:
                 connection.close()
         except sqlite3.Error:
-            raise BackupError(
-                code,
-                "The journal copy does not pass SQLite's integrity check",
-                "Run the command again",
-            ) from None
+            raise BackupError(code, message, "Run the command again") from None
     finally:
         shutil.rmtree(check, ignore_errors=True)
     if rows != [("ok",)]:
-        raise BackupError(
-            code,
-            "The journal copy does not pass SQLite's integrity check",
-            "Run the command again",
-        )
+        raise BackupError(code, message, "Run the command again")

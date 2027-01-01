@@ -96,6 +96,14 @@ def restore_backup(
         )
         doing = "checking the journal copy"
         journal_pass(partial, written, manifest["journal"], code=RESTORE_VERIFY_FAILED)
+        for other in manifest["journals"]:
+            journal_pass(
+                partial,
+                written,
+                other,
+                code=RESTORE_VERIFY_FAILED,
+                message=_journal_message(other),
+            )
         if episodes != manifest["episodes"]:
             raise BackupError(
                 RESTORE_VERIFY_FAILED,
@@ -119,6 +127,17 @@ def restore_backup(
             command="restore",
         ) from None
     return RestoreReport(len(files), manifest["episodes"], into)
+
+
+def _every_journal(manifest: dict) -> list[str]:
+    """The configured journal first, then the others the manifest lists, for the space count."""
+    first = manifest["journal"]
+    return ([first] if first is not None else []) + list(manifest["journals"])
+
+
+def _journal_message(journal_relative: str) -> str:
+    """What a failing copy of another journal says: today's sentence with its file named."""
+    return f"The journal copy {journal_relative} does not pass SQLite's integrity check"
 
 
 def _destination(settings: IngestSettings, backup_dir: Path, into: Path) -> None:
@@ -174,10 +193,10 @@ def _destination(settings: IngestSettings, backup_dir: Path, into: Path) -> None
 
 
 def _space(into: Path, manifest: dict, files: list) -> None:
-    """The manifest's total, the journal's second copy and the margin must fit at the destination's parent."""
+    """The manifest's total, every journal's second copy and the margin must fit at the destination's parent."""
     required = (
         sum(entry["bytes"] for entry in manifest["files"])
-        + second_copy_bytes(files, manifest["journal"])
+        + second_copy_bytes(files, _every_journal(manifest))
         + SPACE_MARGIN_BYTES
     )
     free = shutil.disk_usage(into.parent).free

@@ -414,3 +414,34 @@ def test_a_restore_syncs_every_directory_before_its_rename_and_the_parent_after(
     # The destination's parent after it.
     assert synced[renamed + 1 :] == [("sync", tmp_path)]
     assert (target / "sub" / "deep" / "note.txt").read_bytes() == b"note"
+
+
+def test_a_restore_checks_every_listed_journal_again_as_it_checks_the_first(
+    tmp_path, monkeypatch
+):
+    """A restore checks each journal of `journals` again, as it checks the configured one: one that fails refuses the restore with its file named."""
+    from tests.memory_of_you.backup.test_verify import two_journals
+
+    settings = two_journals(tmp_path, monkeypatch)
+    made = tmp_path / "backup"
+    make_backup(settings, made)
+    manifest = json.loads((made / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["journals"] == ["ingest-sample.db"]
+    real_copyfile = shutil.copyfile
+
+    def corrupts(source, target):
+        real_copyfile(source, target)
+        if (
+            any(part.startswith(".check-") for part in Path(target).parts)
+            and Path(source).name == "ingest-sample.db"
+        ):
+            with open(target, "r+b") as handle:
+                handle.write(b"not a database")
+
+    monkeypatch.setattr(verify_module.shutil, "copyfile", corrupts)
+
+    error = refused(settings, made, into(tmp_path))
+
+    assert error.code == "RESTORE_VERIFY_FAILED"
+    assert "ingest-sample.db" in error.message
+    assert not into(tmp_path).exists()
