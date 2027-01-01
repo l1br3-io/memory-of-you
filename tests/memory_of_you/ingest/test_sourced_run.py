@@ -135,7 +135,7 @@ def real_run(folder: Path, settings: IngestSettings, graph, **options) -> Ingest
 
 def planned(folder: Path, settings: IngestSettings):
     """The episodes a run of the sample plans from `folder`, in thread order."""
-    export = read_sample(folder)
+    export = read_sample(folder, settings).export
     return [
         plan
         for chat in export.chats

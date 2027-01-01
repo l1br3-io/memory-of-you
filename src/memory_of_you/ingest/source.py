@@ -1,4 +1,4 @@
-"""The type a source is, on a leaf of its own: a real source imports this module, never the registry that holds the sources (SPEC-local-files.md, Task 2)."""
+"""The type a source is, on a leaf of its own: a real source imports this module, never the registry that holds the sources (SPEC-local-files.md, Tasks 2 and 3)."""
 
 import re
 from collections.abc import Callable, Sequence
@@ -19,14 +19,44 @@ LINE_BREAKS = ("\n", "\r")
 
 
 @dataclass(frozen=True, slots=True)
+class Characters:
+    """Every character of a text, counted once: placed in a piece, a separator, or whitespace."""
+
+    placed: int = 0
+    whitespace: int = 0
+    separators: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Account:
+    """What a reading did not place: the entries skipped, by reason; the characters; the parts not read, by name; and the parser's notes. Telegram's is empty."""
+
+    skipped: tuple[tuple[str, int], ...] = ()
+    characters: Characters = Characters()
+    not_placed: tuple[tuple[str, int], ...] = ()
+    parts_not_read: tuple[tuple[str, int], ...] = ()
+    notes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Reading:
+    """What reading a folder gave: the canonical stream, the account of what was not placed, and what it was read with."""
+
+    export: "Export"
+    account: Account
+    read_with: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Source:
-    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a folder read into the canonical stream, and what ties a journal to one folder."""
+    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a form that says whether its episodes are conversations or documents, a folder read into a reading, and what ties a journal to one folder."""
 
     id: str
     label: str
     title: str
-    read: Callable[[Path], "Export"]
-    fingerprint: Callable[[Path, "Export"], str]
+    read: Callable[[Path, IngestSettings], "Reading"]
+    fingerprint: Callable[[Path, "Reading"], str]
+    form: str = "conversation"
 
     def __post_init__(self) -> None:
         # A source is the project's own code, so a bad one is refused as it is built.
@@ -45,6 +75,8 @@ class Source:
                 "A source's title neither starts nor ends with a space and holds no"
                 ' ": "'
             )
+        if self.form not in ("conversation", "document"):
+            raise ValueError("A source's form is conversation or document")
 
 
 def find_source(source_id: str, known: Sequence["Source"]) -> "Source | None":

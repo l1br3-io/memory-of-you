@@ -53,13 +53,14 @@ async def run_ingest(
     """One run over a folder, read by `source`: every conversation parsed and planned; a dry run reports and writes nothing, a real run writes its episodes one at a time into an open graph and picks up where the last run stopped. The journal is the source's own."""
     if not dry_run and graph is None:
         raise ValueError("A real run needs an open graph, given to it by its caller")
-    export = source.read(export_dir)
+    reading = source.read(export_dir, settings)
+    export = reading.export
     planned = _plan(export, settings, source)
     if dry_run:
         return _dry_report(export, planned)
     _check_plan(export, planned)
     with open_journal(
-        settings, source.fingerprint(export_dir, export), source.id
+        settings, source.fingerprint(export_dir, reading), source.id
     ) as journal:
         _record(journal, export, planned)
         if retry_failed:
