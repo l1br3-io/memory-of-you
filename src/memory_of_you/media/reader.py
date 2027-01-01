@@ -73,21 +73,14 @@ class MediaResult:
     account: MediaAccount
 
 
+@dataclass(frozen=True)
 class MediaReader:
-    """The step a source with media carries: the fakes of the tests stand in through its four factories."""
+    """The step a source with media carries: the fakes of the tests stand in through its four factories, and two readers of one build are one."""
 
-    def __init__(
-        self,
-        *,
-        read_text: Callable[..., FileText] = read_file,
-        cut_text: Callable[..., list[str]] = split,
-        voice: Callable[..., object] = VoiceReader,
-        describer: Callable[..., object] = ollama,
-    ) -> None:
-        self._read_text = read_text
-        self._cut_text = cut_text
-        self._voice_factory = voice
-        self._describer_factory = describer
+    read_text: Callable[..., FileText] = read_file
+    cut_text: Callable[..., list[str]] = split
+    voice: Callable[..., object] = VoiceReader
+    describer: Callable[..., object] = ollama
 
     async def read(
         self,
@@ -244,7 +237,7 @@ class _Step:
             return
         try:
             file_text = await asyncio.to_thread(
-                self._reader._read_text, medium, kind, self._settings
+                self._reader.read_text, medium, kind, self._settings
             )
         except Skipped as skipped:
             self.counts.count(self.counts.documents_not_read, skipped.reason)
@@ -380,12 +373,12 @@ class _Step:
 
     def _voice_reader(self):
         if self._voice_instance is None:
-            self._voice_instance = self._reader._voice_factory(self._settings)
+            self._voice_instance = self._reader.voice(self._settings)
         return self._voice_instance
 
     def _describer(self):
         if self._describer_instance is None:
-            self._describer_instance = self._reader._describer_factory(self._settings)
+            self._describer_instance = self._reader.describer(self._settings)
         return self._describer_instance
 
     async def _speech_reader(self) -> str:

@@ -301,9 +301,12 @@ def test_a_telegram_run_beside_a_files_run_keeps_two_journals(tmp_path):
     files_run(folder, settings, graph)
     asyncio.run(run_ingest(telegram_dir, settings, graph=graph))
 
+    # The media step's cache sits beside the journals; neither run held a
+    # medium, so it is the empty file the step makes on first use.
     assert sorted(path.name for path in (tmp_path / "data").iterdir()) == [
         "ingest-files.db",
         "ingest.db",
+        "media-cache.db",
     ]
 
 

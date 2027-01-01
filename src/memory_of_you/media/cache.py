@@ -57,6 +57,9 @@ class MediaCache:
                 # database and a hot journal at the first read, not at the connect.
                 connection.execute("SELECT COUNT(*) FROM texts").fetchone()
             else:
+                # Made on first use, as the journal is: the data directory is
+                # made for it, and one no run can write to is refused here.
+                path.parent.mkdir(parents=True, exist_ok=True)
                 connection = sqlite3.connect(
                     path,
                     timeout=LOCK_WAIT_SECONDS,
@@ -65,7 +68,7 @@ class MediaCache:
                 # The rollback mode is SQLite's own; WAL is never set (decision 10).
                 # This first write rolls back whatever a killed run left hot.
                 connection.execute(SCHEMA)
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             if connection is not None:
                 connection.close()
             raise _unavailable() from None

@@ -8,6 +8,7 @@ from memory_of_you.ingest.episodes import TELEGRAM_ID, TELEGRAM_TITLE
 from memory_of_you.ingest.journal import export_fingerprint
 from memory_of_you.ingest.settings import IngestSettings
 from memory_of_you.ingest.source import Account, Reading, Source
+from memory_of_you.media.reader import MediaReader
 from memory_of_you.telegram_export import Export, load_export
 
 
@@ -33,6 +34,7 @@ TELEGRAM = Source(
     read_export,
     reading_fingerprint,
     instance=telegram_instance,
+    media=MediaReader(),
 )
 # The source the files module adds, of form document (decision 12).
 FILES = Source(

@@ -1,9 +1,10 @@
-"""The run: an export parsed, planned and reported; on a real run its episodes are written one at a time. A catch-up plans only what the graph does not hold yet, from the journal's coverage alone."""
+"""The run: an export parsed, planned and reported; on a real run its episodes are written one at a time. The media step of a source that carries one runs after the fingerprint and before any plan. A catch-up plans only what the graph does not hold yet, from the journal's coverage alone."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from memory_of_you.graph import EpisodeInput, Graph, GraphError, GraphHealth
 from memory_of_you.ingest.catch_up import split_chat
@@ -19,6 +20,9 @@ from memory_of_you.ingest.source import Account, Reading, Source
 from memory_of_you.ingest.sources import TELEGRAM
 from memory_of_you.telegram_export import Export
 from memory_of_you.telegram_export.model import Conversation
+
+if TYPE_CHECKING:
+    from memory_of_you.media.reader import MediaAccount
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +53,9 @@ class IngestReport:
     already_ingested: int = 0  # messages of this export the graph held before the run
     no_longer_in_export: int = 0  # messages the graph holds and this export does not
     export_messages: int = 0  # every message the export holds
+    # What the media step did, or None for a source with no step; kept out of
+    # comparisons, since a reading may differ between two runs alone.
+    media: "MediaAccount | None" = field(compare=False, default=None)
 
     def ingested_messages(self) -> int:
         """How many parsed messages sit in episodes marked done; in a catch-up, how many messages of this export the graph holds."""
@@ -75,20 +82,65 @@ async def run_ingest(
             export_dir, reading, settings, graph, dry_run, retry_failed, source
         )
     instance = None if source.instance is None else source.instance(export_dir, export)
+    fingerprint = source.fingerprint(export_dir, reading)
+    reading, media = await _media_step(
+        export_dir, reading, settings, source, instance, dry_run
+    )
+    export = reading.export
     planned = _plan(export, settings, source)
     if dry_run:
-        return _dry_report(export, planned, reading.account)
+        return _dry_report(export, planned, reading.account, media)
     _check_plan(export, planned)
-    with open_journal(
-        settings, source.fingerprint(export_dir, reading), source.id, instance=instance
-    ) as journal:
+    with open_journal(settings, fingerprint, source.id, instance=instance) as journal:
         _record(journal, export, planned)
         if retry_failed:
             journal.reset_failed()
         await _write(planned, journal, graph, settings.max_attempts)
         return _real_report(
-            export, planned, journal, await graph.health(), reading.account
+            export, planned, journal, await graph.health(), reading.account, media
         )
+
+
+async def _media_step(
+    export_dir: Path,
+    reading: Reading,
+    settings: IngestSettings,
+    source: Source,
+    instance: str | None,
+    dry_run: bool,
+) -> tuple[Reading, "MediaAccount | None"]:
+    """The step of a source that carries one, after the fingerprint and before any plan; a source with none is `None` in the report. A plain dry run's coverage is empty, a real run's is what the journal says the graph holds, read from the journal alone."""
+    if source.media is None:
+        return reading, None
+    covered: Mapping[int, Counter] | None = (
+        {} if dry_run else _plain_coverage(settings, source.id, instance)
+    )
+    result = await source.media.read(
+        export_dir, reading, settings, covered=covered, read=not dry_run
+    )
+    return result.reading, result.account
+
+
+def _plain_coverage(
+    settings: IngestSettings, source_id: str, instance: str | None
+) -> dict[int, Counter] | None:
+    """What the graph holds, from the journal alone: `{}` when there is none, `None` when a done row holds no ids. `SOURCE_CHANGED` and `LIMITS_CHANGED` are refused here, before the media step, as `EXPORT_CHANGED` is refused by `open_journal` after it (carried 2027-01-01 from telegram-media, its Task 11)."""
+    try:
+        journal = read_journal(settings, source_id, instance=instance)
+    except IngestError as error:
+        if error.code in ("CATCH_UP_UNSUPPORTED", "INSTANCE_CHANGED"):
+            # A done row without ids, or an account the plain run does not
+            # compare: the run cannot know what the graph holds, so it plans
+            # whole and reads no medium, and `open_journal` refuses what is
+            # its own to refuse after the step.
+            return None
+        raise
+    if journal is None:
+        return {}
+    try:
+        return None if journal.done_without_ids() else journal.covered_ids()
+    finally:
+        journal.close()
 
 
 async def _catch_up(
@@ -112,10 +164,16 @@ async def _catch_up(
     if dry_run:
         journal = read_journal(settings, source.id, instance=instance)
         coverage = {} if journal is None else journal.covered_ids()
+        reading, media = await _catch_up_media(
+            export_dir, reading, settings, source, coverage, False
+        )
+        export = reading.export
         planned, already, gone = _catch_up_plan(export, settings, source, coverage)
         if journal is not None:
             journal.close()
-        return _catch_up_dry_report(export, planned, already, gone, reading.account)
+        return _catch_up_dry_report(
+            export, planned, already, gone, reading.account, media
+        )
     with open_journal(
         settings,
         source.fingerprint(export_dir, reading),
@@ -123,6 +181,10 @@ async def _catch_up(
         instance=instance,
         catch_up=True,
     ) as journal:
+        reading, media = await _catch_up_media(
+            export_dir, reading, settings, source, journal.covered_ids(), True
+        )
+        export = reading.export
         planned, already, gone = _catch_up_plan(
             export, settings, source, journal.covered_ids()
         )
@@ -138,7 +200,25 @@ async def _catch_up(
             already,
             gone,
             reading.account,
+            media,
         )
+
+
+async def _catch_up_media(
+    export_dir: Path,
+    reading: Reading,
+    settings: IngestSettings,
+    source: Source,
+    covered: Mapping[int, Counter],
+    read: bool,
+) -> tuple[Reading, "MediaAccount | None"]:
+    """The step of a catch-up, with the coverage of its journal; a source with none changes nothing."""
+    if source.media is None:
+        return reading, None
+    result = await source.media.read(
+        export_dir, reading, settings, covered=covered, read=read
+    )
+    return result.reading, result.account
 
 
 def _catch_up_plan(
@@ -262,6 +342,7 @@ def _dry_report(
     export: Export,
     planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
     account: Account,
+    media: "MediaAccount | None",
 ) -> IngestReport:
     """What a dry run reports: every chat with its parsed and episode counts, the reading's account, and nothing done or written."""
     return IngestReport(
@@ -285,6 +366,7 @@ def _dry_report(
         account=account,
         _done_messages=0,
         export_messages=export.message_count(),
+        media=media,
     )
 
 
@@ -294,6 +376,7 @@ def _catch_up_dry_report(
     already: int,
     gone: int,
     account: Account,
+    media: "MediaAccount | None",
 ) -> IngestReport:
     """What a dry catch-up reports: every chat with its new messages and this run's episodes, and nothing done, written or read back."""
     return IngestReport(
@@ -320,6 +403,7 @@ def _catch_up_dry_report(
         no_longer_in_export=gone,
         export_messages=export.message_count(),
         account=account,
+        media=media,
     )
 
 
@@ -329,6 +413,7 @@ def _real_report(
     journal: Journal,
     health: GraphHealth,
     account: Account,
+    media: "MediaAccount | None",
 ) -> IngestReport:
     """What a real run reports, read from the journal: each chat's done and failed episodes, and whether every parsed message sits in a done episode."""
     done_messages = journal.done_messages()
@@ -353,6 +438,7 @@ def _real_report(
         account=account,
         _done_messages=ingested,
         export_messages=export.message_count(),
+        media=media,
     )
 
 
@@ -364,6 +450,7 @@ def _catch_up_report(
     already: int,
     gone: int,
     account: Account,
+    media: "MediaAccount | None",
 ) -> IngestReport:
     """What a real catch-up reports, read from the journal: each chat's new messages and the episodes planned for them, with their done and failed among this run's plan alone; the last line's counts over old and new episodes of this export's chats."""
     states = journal.states()
@@ -410,4 +497,5 @@ def _catch_up_report(
         no_longer_in_export=gone,
         export_messages=export.message_count(),
         account=account,
+        media=media,
     )

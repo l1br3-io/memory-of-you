@@ -39,6 +39,7 @@ from memory_of_you.ingest.sources import (
     reading_fingerprint,
     telegram_instance,
 )
+from memory_of_you.media.reader import MediaReader
 from memory_of_you.telegram_export import Chat, ChatKind, Export, load_export
 from memory_of_you.telegram_export.model import Conversation
 from tests.memory_of_you.fakes.source import (
@@ -236,6 +237,7 @@ def test_telegram_and_files_are_the_sources_this_build_knows():
         read_export,
         reading_fingerprint,
         instance=telegram_instance,
+        media=MediaReader(),
     )
     assert FILES == Source(
         "files", "Files", "File", read_folder, folder_fingerprint, form="document"

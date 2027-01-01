@@ -10,8 +10,10 @@ from memory_of_you.ingest.episodes import TELEGRAM_ID
 from memory_of_you.ingest.settings import IngestSettings
 
 if TYPE_CHECKING:
-    # The canonical stream every source reads into; named for the annotations
-    # alone, so the leaf imports nothing of it while the program runs.
+    # The canonical stream every source reads into, and the media step a
+    # source may carry; named for the annotations alone, so the leaf imports
+    # nothing of them while the program runs.
+    from memory_of_you.media.reader import MediaReader
     from memory_of_you.telegram_export import Export
 
 SOURCE_ID = re.compile(r"[a-z][a-z0-9_]{0,15}")
@@ -49,7 +51,7 @@ class Reading:
 
 @dataclass(frozen=True, slots=True)
 class Source:
-    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a form that says whether its episodes are conversations or documents, a folder read into a reading, what ties a journal to one folder, and the account that made an export, or that it has none."""
+    """A source: an id that never changes once anything carries it, what a person reads, the title its episodes' headers begin with, a form that says whether its episodes are conversations or documents, a folder read into a reading, what ties a journal to one folder, the account that made an export, or that it has none, and the step that reads a medium behind a placeholder, or none."""
 
     id: str
     label: str
@@ -58,6 +60,7 @@ class Source:
     fingerprint: Callable[[Path, "Reading"], str]
     form: str = "conversation"
     instance: Callable[[Path, "Export"], str | None] | None = None
+    media: "MediaReader | None" = None  # the step a source with media has
 
     def __post_init__(self) -> None:
         # A source is the project's own code, so a bad one is refused as it is built.

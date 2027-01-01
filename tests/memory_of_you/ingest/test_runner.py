@@ -394,7 +394,11 @@ def test_a_plan_that_loses_a_parsed_message_is_refused_before_anything_is_writte
 
     assert refused.value.code == "PLAN_UNRECONCILED"
     assert refused.value.hint == "Chat 123: the plan holds 1 of 45 messages"
-    assert not data.exists()
+    # Nothing is written: no journal. (The media step's cache may exist under
+    # the data directory, since the step runs before any plan and what it read
+    # stays in the cache; this export holds no medium, so nothing is there.)
+    assert not (data / "ingest.db").exists()
+    assert not (data / "graph.rl").exists()
 
 
 def test_a_journal_of_another_export_is_refused_before_any_graph_call(tmp_path):

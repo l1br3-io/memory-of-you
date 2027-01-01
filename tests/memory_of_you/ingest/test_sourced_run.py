@@ -484,9 +484,11 @@ def test_a_telegram_run_and_a_sample_run_keep_two_journals_beside_one_graph(tmp_
     real_run(sample_dir, settings, graph)
     asyncio.run(run_ingest(telegram_dir, settings, graph=graph))
 
+    # The media step's cache sits beside the journals (telegram-media).
     assert sorted(path.name for path in data.iterdir()) == [
         "ingest-sample.db",
         "ingest.db",
+        "media-cache.db",
     ]
     assert meta(data / "ingest.db")[SOURCE_KEY] == "telegram"
     assert meta(data / SAMPLES_JOURNAL)[SOURCE_KEY] == "sample"
