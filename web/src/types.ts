@@ -83,6 +83,12 @@ export interface SpeechHealth {
   language: string | null
 }
 
+// The reading as health reports it: set up or not, said by the state alone.
+// FAILED says the files are there and the last run did not; the page keeps
+// its button, whose next press tries again. The field is missing from the
+// reply of an older server, which the page reads as no button.
+export type TtsState = 'OFF' | 'NOT_READY' | 'READY' | 'FAILED'
+
 interface HealthBody {
   version: string
   ollama: { state: OllamaState; missingModels: string[] }
@@ -91,6 +97,7 @@ interface HealthBody {
   // Reported as it is, and never part of what decides status.
   cloud: CloudHealth
   speech?: SpeechHealth
+  tts?: { state: TtsState }
 }
 
 // GET /api/health, always 200. DEGRADED when Ollama is not REACHABLE or the
@@ -124,5 +131,13 @@ export type AskResult =
 
 // What a transcription resolves to: the draft, or the failure that stopped it.
 export type TranscribeResult = { kind: 'text'; text: string } | Failure
+
+// What a reading resolves to: the answer's words as audio the page holds in
+// memory, the press taken back while the request ran, or the failure that
+// stopped it. The blob is the caller's to drop once the playback is over.
+export type SpeechResult =
+  | { kind: 'audio'; blob: Blob }
+  | { kind: 'cancelled' }
+  | Failure
 
 export type HealthResult = { kind: 'health'; health: HealthReply } | Failure
