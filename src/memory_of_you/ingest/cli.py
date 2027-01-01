@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -72,12 +72,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _pre_flight(settings: IngestSettings) -> None:
-    """Ready the process, then make sure Ollama answers and has both models, before a real run opens anything.
+    """Ready the process, then make sure Ollama answers and has the models the run will call, before a real run opens anything.
 
-    An Ollama that does not answer, or a model it lacks, stops the run here and is named, so the owner knows what to start or to pull.
+    An Ollama that does not answer, or a model it lacks, stops the run here and is named, so the owner knows what to start or to pull. The vision model of the media step is asked for with the other two, when one is named (carried 2027-01-01 from telegram-media, its Task 13).
     """
     prepare_process(settings)
-    status = check_ollama(settings, (settings.llm_model, settings.embedding_model))
+    models = [settings.llm_model, settings.embedding_model]
+    if settings.media_vision_model:
+        models.append(settings.media_vision_model)
+    status = check_ollama(settings, tuple(models))
     if not status.is_reachable:
         raise IngestError(
             "OLLAMA_UNREACHABLE",
@@ -181,6 +184,9 @@ def _report(report: IngestReport) -> str:
         )
     lines.extend(_account_lines(report))
     messages = sum(chat.parsed_messages for chat in report.chats)
+    if report.media is not None:
+        # The last line counts a document's pieces among its messages.
+        messages += report.media.pieces
     if report.was_catch_up:
         episodes = sum(chat.episodes for chat in report.chats)
         catch_up = f"Catch-up: {messages} new messages in {episodes} episodes"
@@ -189,6 +195,7 @@ def _report(report: IngestReport) -> str:
                 f"; {report.no_longer_in_export} of them no longer in this export"
             )
         lines.append(catch_up + f"; {report.already_ingested} already in the graph")
+    lines.extend(_media_lines(report))
     if report.was_dry_run:
         episodes = sum(chat.episodes for chat in report.chats)
         lines.append(
@@ -203,6 +210,48 @@ def _report(report: IngestReport) -> str:
             f"Reconciled: no, {report.ingested_messages()} of {report.export_messages} messages"
         )
     return "\n".join(lines)
+
+
+def _not_read(counts: Mapping[str, int]) -> str:
+    """The `not read` half of a media line, its reasons sorted by name; nothing at all, and the half is left out."""
+    if not counts:
+        return ""
+    total = sum(counts.values())
+    reasons = ", ".join(f"{reason} {count}" for reason, count in counts.items())
+    return f"; {total} not read: {reasons}"
+
+
+def _media_lines(report: IngestReport) -> list[str]:
+    """The three lines the media step adds, before the last one, each only when its kind is in the export, and counts alone (SPEC-telegram-media.md, Behaviour 16). A dry run says `to read` for `read` and `described`, gives no episodes, and leaves `in the graph` out when it read no journal."""
+    media = report.media
+    if media is None:
+        return []
+    dry = report.was_dry_run
+    lines: list[str] = []
+    if media.documents or media.documents_not_read:
+        line = f"Media: {media.documents} documents read"
+        if not dry:
+            line += (
+                f", {media.pieces} pieces in {media.episodes} episodes,"
+                f" {media.episodes_done} done, {media.episodes_failed} failed"
+            )
+        else:
+            line += f", {media.pieces} pieces"
+        lines.append(line + _not_read(media.documents_not_read))
+    if media.voice_notes or media.voice_not_read:
+        word = "to read" if dry else "read"
+        over = "over the cap" if dry else "cut at the cap"
+        line = (
+            f"Voice notes: {media.voice_notes} {word}, {media.voice_seconds}"
+            f" seconds, {media.voice_cut} {over}"
+        )
+        lines.append(line + _not_read(media.voice_not_read))
+    if media.photos or media.photos_not_read:
+        word = "to read" if dry else "described"
+        lines.append(
+            f"Photos: {media.photos} {word}" + _not_read(media.photos_not_read)
+        )
+    return lines
 
 
 def _account_lines(report: IngestReport) -> list[str]:

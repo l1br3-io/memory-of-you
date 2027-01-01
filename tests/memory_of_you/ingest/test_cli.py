@@ -4,15 +4,21 @@ import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 
 from memory_of_you.graph import GraphError
-from memory_of_you.ingest import IngestSettings, open_journal
-from memory_of_you.ingest.cli import main
+from memory_of_you.ingest import (
+    ChatProgress,
+    IngestSettings,
+    open_journal,
+)
+from memory_of_you.ingest.cli import IngestReport, main
 from memory_of_you.ollama import OllamaStatus
 from tests.memory_of_you.fakes.graph import FakeGraph
 from tests.memory_of_you.ingest.test_runner import (
+    burst,
     one_chat,
     planned_episodes,
     spaced_out,
@@ -365,3 +371,166 @@ def test_no_log_record_or_output_line_carries_a_marker_after_a_command_line_call
         assert marker not in caplog.text
         assert marker not in captured.out
         assert marker not in captured.err
+
+
+# ---- Task 13: the three media lines, and the third model ----
+
+
+def media_report(**overrides) -> IngestReport:
+    """A Telegram-shaped report whose media step read one of everything; the report's own fields come along in `overrides`."""
+    from memory_of_you.media.reader import MediaAccount
+
+    row = {
+        "chats": (
+            ChatProgress(123, "private_supergroup", 3, 1, 1, 0),
+            ChatProgress(-100, "public_channel", 7, 3, 3, 0),
+        ),
+        "episodes_done": 4,
+        "episodes_failed": 0,
+        "is_reconciled": True,
+        "storage_form": "file",
+        "owner_known": True,
+        "was_dry_run": False,
+        "_done_messages": 10,
+        "export_messages": 10,
+    }
+    row_overrides = {name: value for name, value in overrides.items() if name in row}
+    row.update(row_overrides)
+
+    fields = {
+        "documents": 2,
+        "pieces": 5,
+        "episodes": 2,
+        "episodes_done": 2,
+        "episodes_failed": 0,
+        "documents_not_read": {"not included": 3, "other kind": 1},
+        "voice_notes": 4,
+        "voice_seconds": 120,
+        "voice_cut": 1,
+        "voice_not_read": {"in the graph": 2, "not Ogg": 1},
+        "photos": 3,
+        "photos_not_read": {"in the graph": 5},
+    }
+    for name, value in overrides.items():
+        if name not in row:
+            fields[name] = value
+    return IngestReport(**row, media=MediaAccount(**fields))
+
+
+def test_the_three_lines_of_a_real_run():
+    from memory_of_you.ingest.cli import _report
+
+    lines = _report(media_report()).splitlines()
+    assert (
+        "Media: 2 documents read, 5 pieces in 2 episodes, 2 done, 0 failed; 4 not read: not included 3, other kind 1"
+        in lines
+    )
+    assert (
+        "Voice notes: 4 read, 120 seconds, 1 cut at the cap; 3 not read: in the graph 2, not Ogg 1"
+        in lines
+    )
+    assert "Photos: 3 described; 5 not read: in the graph 5" in lines
+    # Before the last one.
+    assert lines[-1].startswith("Reconciled") or lines[-1].startswith("Dry run")
+
+
+def test_the_three_lines_of_a_dry_run_say_to_read():
+    from memory_of_you.ingest.cli import _report
+
+    lines = _report(media_report(was_dry_run=True, is_reconciled=False)).splitlines()
+    assert (
+        "Media: 2 documents read, 5 pieces; 4 not read: not included 3, other kind 1"
+        in lines
+    )
+    assert (
+        "Voice notes: 4 to read, 120 seconds, 1 over the cap; 3 not read: in the graph 2, not Ogg 1"
+        in lines
+    )
+    assert "Photos: 3 to read; 5 not read: in the graph 5" in lines
+
+
+def test_a_line_is_left_out_when_its_kind_is_not_in_the_export():
+    from memory_of_you.ingest.cli import _report
+
+    lines = _report(
+        media_report(
+            documents=0,
+            pieces=0,
+            episodes=0,
+            episodes_done=0,
+            documents_not_read={},
+            voice_notes=0,
+            voice_seconds=0,
+            voice_cut=0,
+            voice_not_read={},
+            photos=0,
+            photos_not_read={},
+        )
+    ).splitlines()
+
+    assert not any(line.startswith("Media:") for line in lines)
+    assert not any(line.startswith("Voice notes:") for line in lines)
+    assert not any(line.startswith("Photos:") for line in lines)
+
+
+def test_the_not_read_half_is_left_out_when_nothing_was():
+    from memory_of_you.ingest.cli import _report
+
+    lines = _report(
+        media_report(documents_not_read={}, voice_not_read={}, photos_not_read={})
+    ).splitlines()
+
+    assert "Media: 2 documents read, 5 pieces in 2 episodes, 2 done, 0 failed" in lines
+    assert "Voice notes: 4 read, 120 seconds, 1 cut at the cap" in lines
+    assert "Photos: 3 described" in lines
+
+
+def test_the_last_line_counts_a_documents_pieces(tmp_path):
+    from memory_of_you.ingest.cli import _report
+
+    lines = _report(media_report(was_dry_run=True, is_reconciled=False)).splitlines()
+    # Two chats of 3 and 7 parsed messages, plus 5 pieces.
+    assert "Dry run: 15 messages in 4 episodes, nothing written" in lines
+
+
+def test_a_media_error_exits_2_with_nothing_on_stdout(tmp_path, pre_flight, capsys):
+    data_dir = Path(os.environ["MOY_DATA_DIR"])
+    data_dir.mkdir(parents=True, exist_ok=True)
+    (data_dir / "media-cache.db").write_bytes(b"not a database")
+    export_dir = write_export(tmp_path, one_chat(spaced_out(3)))
+
+    code = main([str(export_dir)])
+
+    out, err = capsys.readouterr()
+    assert code == 2
+    assert out == ""
+    assert "The media cache cannot be used" in err
+
+
+def test_the_pre_flight_looks_for_the_vision_model_when_one_is_named(
+    tmp_path, pre_flight, monkeypatch
+):
+    monkeypatch.setenv("MOY_MEDIA_VISION_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+    export_dir = write_export(tmp_path, one_chat(burst(3)))
+
+    main([str(export_dir)])
+
+    assert pre_flight.calls[1] == (
+        "check",
+        ("deepseek-r1:7b", "nomic-embed-text", "qwen3-vl:4b-instruct-q4_K_M"),
+    )
+
+
+def test_a_missing_vision_model_is_refused_with_its_pull(
+    tmp_path, pre_flight, monkeypatch, capsys
+):
+    monkeypatch.setenv("MOY_MEDIA_VISION_MODEL", "qwen3-vl:4b-instruct-q4_K_M")
+    pre_flight.missing = ("qwen3-vl:4b-instruct-q4_K_M",)
+    export_dir = write_export(tmp_path, one_chat(burst(3)))
+
+    code = main([str(export_dir)])
+    _out, err = capsys.readouterr()
+
+    assert code == 2
+    assert "ollama pull qwen3-vl:4b-instruct-q4_K_M" in err
+    assert "qwen3-vl:4b-instruct-q4_K_M" in err
