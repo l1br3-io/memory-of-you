@@ -1,0 +1,32 @@
+"""The readers that turn a file of the owner's own into text: the rule every kind goes through, and one reader per kind. The walk that serves a folder is `folder.py` (SPEC-local-files.md, Project structure)."""
+
+from memory_of_you.files.text_file import FileText, Skipped, read_file
+from memory_of_you.ingest.source import Characters
+
+# Raised by hand whenever a reader, a suffix list or the paragraph rule changes
+# what it places; in the fingerprint, so a journal never holds as done the
+# episodes of a text no reader gives any more.
+READER_VERSION = "1"
+
+# Why a file is never read, in the order the account shows them.
+SKIPPED_REASONS = (
+    "hidden",
+    "link",
+    "not a regular file",
+    "name",
+    "unknown kind",
+    "undecodable",
+    "too large",
+    "encrypted",
+    "unreadable",
+    "no text",
+)
+
+__all__ = [
+    "READER_VERSION",
+    "SKIPPED_REASONS",
+    "Characters",
+    "FileText",
+    "Skipped",
+    "read_file",
+]
