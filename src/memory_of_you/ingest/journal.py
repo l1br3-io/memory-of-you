@@ -216,6 +216,16 @@ class Journal:
         with self._writing():
             self._connection.execute("DELETE FROM episodes WHERE status != 'done'")
 
+    def episodes_of(self, chat_id: int) -> int:
+        """How many rows the conversation holds in the journal, every status among them, counted from `episodes` each time. The reader a resumed run's table takes its episodes column from (carried 2027-01-01 from telegram-media, its Task 12)."""
+        try:
+            found = self._connection.execute(
+                "SELECT COUNT(*) FROM episodes WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+        except sqlite3.Error as error:
+            raise _unavailable(self._path) from error
+        return int(found[0])
+
     def done_episodes(self, chat_ids: Collection[int]) -> int:
         """How many done episodes belong to the chats named, counted from `episodes` each time."""
         named = list(chat_ids)

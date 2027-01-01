@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,7 +19,7 @@ from memory_of_you.ingest.settings import IngestSettings
 from memory_of_you.ingest.source import Account, Reading, Source
 from memory_of_you.ingest.sources import TELEGRAM
 from memory_of_you.telegram_export import Export
-from memory_of_you.telegram_export.model import Conversation
+from memory_of_you.telegram_export.model import Conversation, DocumentConversation
 
 if TYPE_CHECKING:
     from memory_of_you.media.reader import MediaAccount
@@ -83,14 +83,24 @@ async def run_ingest(
         )
     instance = None if source.instance is None else source.instance(export_dir, export)
     fingerprint = source.fingerprint(export_dir, reading)
-    reading, media = await _media_step(
-        export_dir, reading, settings, source, instance, dry_run
+    media = None
+    covered = None
+    if source.media is not None:
+        covered = {} if dry_run else _plain_coverage(settings, source.id, instance)
+        result = await source.media.read(
+            export_dir, reading, settings, covered=covered, read=not dry_run
+        )
+        reading, media = result.reading, result.account
+        export = reading.export
+    planned = (
+        _plan(export, settings, source)
+        if covered is None
+        else _planned_by_coverage(export, settings, source, covered)
     )
-    export = reading.export
-    planned = _plan(export, settings, source)
     if dry_run:
         return _dry_report(export, planned, reading.account, media)
-    _check_plan(export, planned)
+    if covered is None:
+        _check_plan(export, planned)
     with open_journal(settings, fingerprint, source.id, instance=instance) as journal:
         _record(journal, export, planned)
         if retry_failed:
@@ -101,24 +111,15 @@ async def run_ingest(
         )
 
 
-async def _media_step(
-    export_dir: Path,
-    reading: Reading,
+def _planned_by_coverage(
+    export: Export,
     settings: IngestSettings,
     source: Source,
-    instance: str | None,
-    dry_run: bool,
-) -> tuple[Reading, "MediaAccount | None"]:
-    """The step of a source that carries one, after the fingerprint and before any plan; a source with none is `None` in the report. A plain dry run's coverage is empty, a real run's is what the journal says the graph holds, read from the journal alone."""
-    if source.media is None:
-        return reading, None
-    covered: Mapping[int, Counter] | None = (
-        {} if dry_run else _plain_coverage(settings, source.id, instance)
-    )
-    result = await source.media.read(
-        export_dir, reading, settings, covered=covered, read=not dry_run
-    )
-    return result.reading, result.account
+    covered: Mapping[int, Counter],
+) -> list[tuple[Conversation, list[EpisodePlan]]]:
+    """Every conversation with the episodes of its new stretches, the documents' among them, each stretch planned from the ordinal it begins at, so its episodes carry the names the rows already have. The plan check holds against the uncovered count of each conversation, before anything is recorded."""
+    planned, _, _ = _catch_up_plan(export, settings, source, covered)
+    return planned
 
 
 def _plain_coverage(
@@ -300,10 +301,14 @@ def _record(
     export: Export,
     planned: Sequence[tuple[Conversation, list[EpisodePlan]]],
 ) -> None:
-    """Every chat and every planned episode brought into the journal, which leaves an episode it already holds as it was."""
+    """Every planned episode brought into the journal, which leaves an episode it already holds as it was; then every conversation's row, whose episodes are its rows in the journal, a resumed run's among them. A document's conversation takes no row in the chats."""
     for chat, plans in planned:
-        journal.record_chat(chat, len(export.messages(chat.id)), len(plans))
         journal.record_episodes(plans)
+        if isinstance(chat, DocumentConversation):
+            continue
+        journal.record_chat(
+            chat, len(export.messages(chat.id)), journal.episodes_of(chat.id)
+        )
 
 
 async def _write(
@@ -356,6 +361,7 @@ def _dry_report(
                 0,
             )
             for chat, plans in planned
+            if not isinstance(chat, DocumentConversation)
         ),
         episodes_done=0,
         episodes_failed=0,
@@ -420,13 +426,35 @@ def _real_report(
     ingested = sum(done_messages.values())
     chats: list[ChatProgress] = []
     reconciled = ingested == export.message_count()
+    documents = 0
+    done_documents = failed_documents = 0
     for chat, plans in planned:
         parsed = len(export.messages(chat.id))
         done, failed = journal.counts(chat.id)
-        chats.append(
-            ChatProgress(chat.id, str(chat.kind), parsed, len(plans), done, failed)
-        )
         reconciled = reconciled and done_messages.get(chat.id, 0) == parsed
+        if isinstance(chat, DocumentConversation):
+            # No row in the table: the Media line sums the documents' episodes.
+            documents += journal.episodes_of(chat.id)
+            done_documents += done
+            failed_documents += failed
+            continue
+        chats.append(
+            ChatProgress(
+                chat.id,
+                str(chat.kind),
+                parsed,
+                journal.episodes_of(chat.id),
+                done,
+                failed,
+            )
+        )
+    if media is not None:
+        media = replace(
+            media,
+            episodes=documents,
+            episodes_done=done_documents,
+            episodes_failed=failed_documents,
+        )
     return IngestReport(
         chats=tuple(chats),
         episodes_done=sum(progress.episodes_done for progress in chats),

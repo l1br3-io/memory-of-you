@@ -7,12 +7,14 @@ called and no child is started.
 
 import asyncio
 import sqlite3
+import uuid
 from os import environ
 from pathlib import Path
 
 import pytest
 
 from memory_of_you.ingest import IngestError, IngestSettings, Source, run_ingest
+from memory_of_you.ingest.episodes import EPISODE_NAMESPACE
 from memory_of_you.ingest.journal import export_fingerprint
 from memory_of_you.ingest.sources import (
     TELEGRAM_ID,
@@ -226,3 +228,254 @@ def test_the_step_runs_before_the_journal_is_opened(tmp_path):
     finally:
         connection.close()
     assert [row[0] for row in rows] == [fixtures.SENDER_MARKER]
+
+
+# ---- Task 12: a plain run plans what the graph lacks ----
+
+
+def spaced(export_dir: Path) -> Path:
+    """An export of ten timed messages 25 hours apart, so ten episodes of one message each."""
+    chat = fixtures.chat(
+        123,
+        fixtures.CHAT_MARKER,
+        "private_supergroup",
+        [
+            fixtures.message(
+                number,
+                str(FIRST + number * 90_000),
+                "Anna",
+                "user7",
+                text=f"words {number}",
+            )
+            for number in range(1, 11)
+        ],
+    )
+    fixtures.write_document(
+        export_dir, fixtures.whole_account_export([chat], user_id=6013)
+    )
+    return export_dir
+
+
+def rows_of(journal_file: Path) -> list[tuple]:
+    reader = sqlite3.connect(journal_file)
+    try:
+        return reader.execute(
+            "SELECT name, status, attempts FROM episodes ORDER BY start_ordinal"
+        ).fetchall()
+    finally:
+        reader.close()
+
+
+def test_a_resumed_run_plans_by_coverage_and_its_rows_keep_their_names_and_attempts(
+    tmp_path,
+):
+    data = tmp_path / "data"
+    export_dir = spaced(tmp_path / "export")
+    settings = settings_in(data)
+    graph = FakeGraph()
+    asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=graph,
+            source=media_source(FakeVoiceReader("READY", ["first"])),
+        )
+    )
+    # The third episode fails after the run: its message is not in the graph.
+    names_and_states = rows_of(settings.journal_file)
+    failed_name = names_and_states[2][0]
+    writer = sqlite3.connect(settings.journal_file)
+    with writer:
+        writer.execute(
+            "UPDATE episodes SET status = 'failed', attempts = 1"
+            " WHERE start_ordinal = 2"
+        )
+    writer.close()
+    graph.calls.clear()
+
+    second = asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=graph,
+            source=media_source(FakeVoiceReader("READY", ["second"])),
+        )
+    )
+
+    # The stretch begins at the failed episode's first message, so its
+    # episode carries the name the row already has, and it is sent again.
+    sent = [call.name for call in graph.calls]
+    assert sent == [failed_name]
+    rows = rows_of(settings.journal_file)
+    assert [row[0] for row in rows] == [row[0] for row in names_and_states]
+    assert rows[0][1:] == ("done", 0)  # a done row keeps its status and attempts
+    assert rows[2][1:] == ("done", 1)  # the retried one keeps its attempt count
+    assert all(row[1] == "done" for row in rows)
+    assert (
+        second.chats[0].episodes == 10
+    )  # the rows in the journal, not this run's plan
+    assert second.ingested_messages() == 10
+
+
+def test_a_transcript_that_changes_between_runs_sends_each_message_once(tmp_path):
+    data = tmp_path / "data"
+    export_dir = spaced(tmp_path / "export")
+    settings = settings_in(data)
+    graph = FakeGraph()
+
+    asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=graph,
+            source=media_source(FakeVoiceReader("READY", ["first run's words"])),
+        )
+    )
+    assert len(graph.calls) == 10
+    graph.calls.clear()
+
+    asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=graph,
+            source=media_source(FakeVoiceReader("READY", ["utterly different"])),
+        )
+    )
+
+    assert graph.calls == []  # the graph holds every message; nothing is sent again
+    assert rows_of(settings.journal_file)[0][1] == "done"
+
+
+def test_the_second_run_over_a_finished_export_reads_no_model(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_voice_export(tmp_path / "export")
+    settings = settings_in(data)
+    graph = FakeGraph()
+    asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=graph,
+            source=media_source(FakeVoiceReader("READY", ["the words"])),
+        )
+    )
+    graph.calls.clear()
+    fake_voice = FakeVoiceReader("READY", ["never asked"])
+
+    asyncio.run(
+        run_ingest(export_dir, settings, graph=graph, source=media_source(fake_voice))
+    )
+
+    assert graph.calls == []
+    assert fake_voice.asked == []  # no model call, so no child was ever started
+
+
+def test_the_documents_episodes_are_counted_in_the_media_account(tmp_path):
+    data = tmp_path / "data"
+    export_dir = tmp_path / "export"
+    chat = fixtures.chat(
+        123,
+        fixtures.CHAT_MARKER,
+        "private_supergroup",
+        [
+            fixtures.message(
+                1,
+                str(FIRST),
+                "Anna",
+                "user7",
+                file="files/notes.txt",
+                file_name="notes.txt",
+                file_size=64,
+            )
+        ],
+    )
+    fixtures.write_document(
+        export_dir, fixtures.whole_account_export([chat], user_id=6013)
+    )
+    (export_dir / "files").mkdir()
+    (export_dir / "files" / "notes.txt").write_text(
+        "First line.\n\nSecond line.\n", encoding="utf-8"
+    )
+    settings = settings_in(data)
+
+    report = asyncio.run(
+        run_ingest(
+            export_dir,
+            settings,
+            graph=FakeGraph(),
+            source=media_source(FakeVoiceReader("READY", [])),
+        )
+    )
+
+    assert report.media is not None
+    assert report.media.documents == 1
+    assert report.media.pieces == 2
+    assert report.media.episodes == report.media.episodes_done
+    assert report.media.episodes_done >= 1
+    assert report.media.episodes_failed == 0
+    # The document's conversation takes no row in the table.
+    assert all(progress.chat_id == 123 for progress in report.chats)
+
+
+OLD_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS chats (chat_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, parsed_messages INTEGER NOT NULL, episodes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS episodes (uuid TEXT PRIMARY KEY, chat_id INTEGER NOT NULL, name TEXT NOT NULL, start_ordinal INTEGER NOT NULL, first_id INTEGER NOT NULL, last_id INTEGER NOT NULL, message_count INTEGER NOT NULL, body_hash TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, updated_at TEXT NOT NULL);
+"""
+
+
+def test_a_journal_of_the_older_build_reads_nothing_and_gives_its_rows_ids(tmp_path):
+    data = tmp_path / "data"
+    export_dir = write_voice_export(tmp_path / "export")
+    settings = settings_in(data)
+    # A journal of the older build: no message_ids column, done rows, and
+    # today's fingerprint, limits and source.
+    data.mkdir()
+    connection = sqlite3.connect(data / "ingest.db")
+    connection.executescript(OLD_SCHEMA)
+    fingerprint = export_fingerprint(export_dir, load_export(export_dir))
+    connection.executemany(
+        "INSERT INTO meta (key, value) VALUES (?, ?)",
+        [
+            ("schema_version", "1"),
+            ("export_fingerprint", fingerprint),
+            ("episode_limits", "20:4000:24"),
+            ("source", "telegram"),
+            ("source_instance", "user6013"),
+        ],
+    )
+    connection.execute(
+        "INSERT INTO chats (chat_id, kind, parsed_messages, episodes) VALUES (456, 'private_supergroup', 2, 1)"
+    )
+    old_uuid = str(uuid.uuid5(EPISODE_NAMESPACE, "telegram:456#0:1-2"))
+    connection.execute(
+        "INSERT INTO episodes (uuid, chat_id, name, start_ordinal, first_id,"
+        " last_id, message_count, body_hash, status, attempts, updated_at)"
+        " VALUES (?, 456, 'telegram:456#0:1-2', 0, 1, 2, 2, 'hash',"
+        " 'done', 0, '2026-01-01T00:00:00')",
+        (old_uuid,),
+    )
+    connection.commit()
+    connection.close()
+
+    graph = FakeGraph()
+    fake_voice = FakeVoiceReader("READY", ["never asked"])
+    report = asyncio.run(
+        run_ingest(export_dir, settings, graph=graph, source=media_source(fake_voice))
+    )
+
+    # The step read nothing: the run cannot know what the graph holds.
+    assert fake_voice.asked == []
+    # The done row is never sent again.
+    assert all(call.uuid != old_uuid for call in graph.calls)
+    # Every row was given its ids.
+    reader = sqlite3.connect(settings.journal_file)
+    try:
+        found = reader.execute(
+            "SELECT uuid, message_ids FROM episodes ORDER BY uuid"
+        ).fetchall()
+    finally:
+        reader.close()
+    assert {uuid for uuid, ids in found if ids is None} == set()
+    assert report.chats[0].episodes == 1  # the row, in the journal

@@ -159,7 +159,7 @@ def uuids(calls: list) -> list[str]:
     return [call.uuid for call in calls]
 
 
-def first_message_only(chat, messages, settings) -> list[EpisodePlan]:
+def first_message_only(chat, messages, settings, **_: object) -> list[EpisodePlan]:
     """`plan_chat` as a broken plan would behave: every message after the first is lost."""
     return plan_chat(chat, messages[:1], settings)
 
