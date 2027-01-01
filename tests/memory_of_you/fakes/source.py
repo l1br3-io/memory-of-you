@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 
 from memory_of_you.errors import MoyError
-from memory_of_you.ingest.sources import Source
+from memory_of_you.ingest.source import Source
 from memory_of_you.telegram_export import Export, Message, MessageKind
 
 SAMPLE_FILE = "sample.json"

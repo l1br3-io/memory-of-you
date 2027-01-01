@@ -1,0 +1,60 @@
+"""The leaf the type a source is lives on (SPEC-local-files.md, Task 2): `ingest/source.py` imports neither the registry that holds the sources nor the package of a real source, so a real source can import the type without a cycle."""
+
+import ast
+from pathlib import Path
+
+import memory_of_you
+
+# The package as it is imported, so the walk covers the code that runs.
+PACKAGE = Path(memory_of_you.__file__).resolve().parent
+SOURCE = PACKAGE / "ingest" / "source.py"
+# The registry, and the real source package this module adds; a real source
+# imports the type, never the other way round.
+FORBIDDEN = ("memory_of_you.ingest.sources", "memory_of_you.files")
+
+
+def imports_module(path: Path, module: str) -> bool:
+    """Whether the file imports `module`, by either import form.
+
+    A comment or a docstring that names it does not count.
+    """
+    for node in ast.walk(
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    ):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            names = [] if node.level else [node.module or ""]
+        else:
+            continue
+        if any(name == module or name.startswith(module + ".") for name in names):
+            return True
+    return False
+
+
+def test_the_type_leaf_imports_neither_the_registry_nor_a_real_source():
+    # The walk is over a file that exists, so a missing leaf fails here and not
+    # as a read error.
+    assert SOURCE.exists()
+    for module in FORBIDDEN:
+        assert imports_module(SOURCE, module) is False, module
+
+
+def test_a_planted_import_is_found_by_any_form(tmp_path):
+    plain = tmp_path / "plain.py"
+    plain.write_text("import memory_of_you.ingest.sources\n")
+    member = tmp_path / "member.py"
+    member.write_text("from memory_of_you.ingest.sources import Source\n")
+    nested = tmp_path / "nested.py"
+    nested.write_text("from memory_of_you.files import folder\n")
+    clean = tmp_path / "clean.py"
+    clean.write_text(
+        '"""memory_of_you.ingest.sources is never imported here."""\n'
+        "# from memory_of_you.ingest.sources import Source\n"
+        "from memory_of_you.ingest.settings import IngestSettings\n"
+    )
+
+    assert imports_module(plain, "memory_of_you.ingest.sources")
+    assert imports_module(member, "memory_of_you.ingest.sources")
+    assert imports_module(nested, "memory_of_you.files")
+    assert imports_module(clean, "memory_of_you.ingest.sources") is False

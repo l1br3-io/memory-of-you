@@ -9,12 +9,12 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export.model import Message
+from memory_of_you.telegram_export.model import Conversation, Message
 
 if TYPE_CHECKING:
-    # `sources` reads this module's constants, so nothing of it is imported here
-    # while the program runs.
-    from memory_of_you.ingest.sources import Conversation, Source
+    # `sources` reads this module's constants, so nothing of the registry or of
+    # the type's leaf is imported here while the program runs.
+    from memory_of_you.ingest.source import Source
 
 TELEGRAM_ID = "telegram"
 # The title a header begins with; the prefix is the title after "# ", and a space.
@@ -118,7 +118,7 @@ def parse_body(body: str) -> ParsedEpisode:
 
 
 def plan_chat(
-    chat: "Conversation",
+    chat: Conversation,
     messages: Sequence[Message],
     settings: IngestSettings,
     source: "Source | None" = None,

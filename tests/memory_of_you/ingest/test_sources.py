@@ -13,7 +13,6 @@ from memory_of_you.ingest import (
     TELEGRAM,
     TELEGRAM_ID,
     TELEGRAM_TITLE,
-    Conversation,
     EpisodePlan,
     IngestError,
     IngestSettings,
@@ -32,8 +31,9 @@ from memory_of_you.ingest.journal import (
     SOURCE_KEY,
     export_fingerprint,
 )
-from memory_of_you.ingest.sources import SOURCE_ID
-from memory_of_you.telegram_export import Chat, ChatKind, load_export
+from memory_of_you.ingest.source import SOURCE_ID
+from memory_of_you.telegram_export import Chat, ChatKind, Export, load_export
+from memory_of_you.telegram_export.model import Conversation
 from tests.memory_of_you.fakes.source import (
     SAMPLE,
     SAMPLE_FILE,
@@ -237,14 +237,14 @@ ADDED = (TELEGRAM, SAMPLE)
 
 
 def test_a_source_is_found_by_its_id_and_an_unknown_one_is_not():
-    assert find_source("telegram") is TELEGRAM
-    assert find_source("sample") is None
+    assert find_source("telegram", KNOWN) is TELEGRAM
+    assert find_source("sample", KNOWN) is None
     assert find_source("sample", ADDED) is SAMPLE
 
 
 def test_a_label_is_the_registrys_or_the_id_itself():
-    assert label_of("telegram") == "Telegram"
-    assert label_of("files") == "files"
+    assert label_of("telegram", KNOWN) == "Telegram"
+    assert label_of("files", KNOWN) == "files"
     assert label_of("sample", ADDED) == "Sample"
 
 
@@ -275,6 +275,18 @@ def test_a_telegram_chat_and_the_samples_thread_are_conversations(tmp_path):
 
     assert isinstance(WORK, Conversation)
     assert isinstance(read_sample(tmp_path).chats[0], Conversation)
+
+
+def test_export_of_builds_an_export_any_reader_can_give(tmp_path):
+    write_sample(tmp_path)
+    line = read_sample(tmp_path).messages(7)[0]
+
+    export = Export.of(1, [TRIP], {7: (line,)})
+
+    assert export.owner_id == 1
+    assert export.chats == [TRIP]
+    assert export.messages(7) == (line,)
+    assert export.message_count() == 1
 
 
 # ---- The synthetic source ----

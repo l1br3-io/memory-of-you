@@ -6,18 +6,14 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Self
+from typing import Self
 
 from memory_of_you.errors import MoyError
 from memory_of_you.ingest.episodes import TELEGRAM_ID, EpisodePlan
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.telegram_export.model import Export
+from memory_of_you.ingest.source import journal_file_for
+from memory_of_you.telegram_export.model import Conversation, Export
 from memory_of_you.telegram_export.parser import RESULT_FILE
-
-if TYPE_CHECKING:
-    # `sources` reads `export_fingerprint` from this module as it is imported, so
-    # nothing of it is imported here while the program runs.
-    from memory_of_you.ingest.sources import Conversation
 
 SCHEMA_VERSION = "1"
 # One run uses the journal at a time. A second one holding it is refused, not waited for.
@@ -208,8 +204,6 @@ def open_journal(
     settings: IngestSettings, fingerprint: str, source: str = TELEGRAM_ID
 ) -> Journal:
     """The journal of `source` for one export, at the file `journal_file_for` names: made on first use under the episode limits of that run. Another source's raises `SOURCE_CHANGED`, another export's `EXPORT_CHANGED`, one written under other limits `LIMITS_CHANGED`, and one that cannot be opened or written `JOURNAL_UNAVAILABLE`. A journal older than the source row is adopted: with no episode it takes this run's source, with one it is Telegram's."""
-    from memory_of_you.ingest.sources import journal_file_for
-
     path = journal_file_for(settings, source)
     limits = _limits(settings)
     connection: sqlite3.Connection | None = None

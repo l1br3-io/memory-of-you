@@ -8,8 +8,10 @@ from memory_of_you.graph import EpisodeInput, Graph, GraphError, GraphHealth
 from memory_of_you.ingest.episodes import EpisodePlan, plan_chat
 from memory_of_you.ingest.journal import IngestError, Journal, open_journal
 from memory_of_you.ingest.settings import IngestSettings
-from memory_of_you.ingest.sources import TELEGRAM, Conversation, Source
+from memory_of_you.ingest.source import Source
+from memory_of_you.ingest.sources import TELEGRAM
 from memory_of_you.telegram_export import Export
+from memory_of_you.telegram_export.model import Conversation
 
 
 @dataclass(frozen=True, slots=True)

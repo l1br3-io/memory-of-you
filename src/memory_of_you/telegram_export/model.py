@@ -1,10 +1,11 @@
 """The data this module hands out: the only types that cross its boundary."""
 
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Protocol, runtime_checkable
 
 
 class ChatKind(StrEnum):
@@ -29,6 +30,15 @@ class MessageKind(StrEnum):
     MESSAGE = "message"
     SERVICE = "service"
     UNSUPPORTED = "unsupported"
+
+
+@runtime_checkable
+class Conversation(Protocol):
+    """What the pipeline reads of a conversation, of any source. Its kind is a `ChatKind` or a plain word, and is always read with `str()`."""
+
+    id: int
+    name: str | None
+    kind: ChatKind | str
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +81,20 @@ class Export:
     # Each chat's messages as `messages` hands them out, by chat id. Kept out of
     # the repr, which would otherwise hold every message of the export.
     _messages: dict[int, tuple[Message, ...]] = field(repr=False)
+
+    @classmethod
+    def of(
+        cls,
+        owner_id: int | None,
+        chats: Sequence[Conversation],
+        messages: Mapping[int, Sequence[Message]],
+    ) -> "Export":
+        """An export a reader builds: the public way in, since the constructor's messages come under a private name. Neither this nor `Conversation` joins the package's `__all__`, which a test pins."""
+        return cls(
+            owner_id=owner_id,
+            chats=list(chats),
+            _messages={chat_id: tuple(items) for chat_id, items in messages.items()},
+        )
 
     def messages(self, chat_id: int) -> Sequence[Message]:
         """The messages of one chat in ascending `(at, id)` order, an entry without a time last; a chat the export does not hold has none."""
