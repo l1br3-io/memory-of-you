@@ -11,6 +11,9 @@ import io
 import struct
 import wave
 
+import pytest
+
+from memory_of_you.speech.audio import BadWav, read_wav
 from tests.memory_of_you.speech.fixtures import (
     SUBFORMAT_FLOAT,
     SUBFORMAT_PCM,
@@ -234,3 +237,92 @@ def test_a_chunk_after_data_changes_nothing():
 # The builder itself, once: a chunk named by the tests is id, size, body.
 def test_the_builder_lays_a_named_chunk_out_as_its_id_its_size_its_body():
     assert chunk(b"LIST", b"ab") == b"LIST" + struct.pack("<L", 2) + b"ab"
+
+
+# ---- read_wav: the container the route takes, into samples ----
+#
+# The contract is narrower than what wave opens: format 1 alone, one channel,
+# 16000 a second, 16 bits a frame, a whole number of frames at least one, and
+# all of the data chunk in the body. The chunks are walked for what wave does
+# not check; wave is refused on top for what it refuses itself.
+
+
+def test_read_wav_gives_one_float_a_frame_each_divided_by_32768():
+    frames = struct.pack("<4h", 32767, -32768, 0, 1)
+
+    samples = read_wav(wav_bytes(frames=frames))
+
+    assert samples.typecode == "f"
+    assert list(samples) == pytest.approx([32767 / 32768, -1.0, 0.0, 1 / 32768])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        wav_bytes(frames=b"\x01\x00\x02\x00\x03\x00\x04\x00", channels=2),
+        wav_bytes(frames=b"\x01\x02\x03\x04", bits_per_sample=8),
+        wav_bytes(frames=TWO_FRAMES, sample_rate=44_100),
+        wav_bytes(frames=TWO_FRAMES, audio_format=3),
+        wav_bytes(frames=TWO_FRAMES, fmt_body=fmt_extensible(SUBFORMAT_PCM)),
+        wav_bytes(frames=TWO_FRAMES, fmt_body=fmt_extensible(SUBFORMAT_FLOAT)),
+        wav_bytes(frames=FIVE_ODD_BYTES),
+        wav_bytes(frames=b"\x01\x00", data_size=8),
+        wav_bytes(frames=b"", data_size=0),
+        wav_bytes(frames=TWO_FRAMES, data_before_fmt=True),
+        wav_bytes(frames=TWO_FRAMES, with_data=False),
+        wav_bytes(frames=TWO_FRAMES, fmt_size=0),
+        wav_bytes(frames=TWO_FRAMES, fmt_size=10),
+        b"",
+        b"RIFF",
+        b"not a wave file at all, just words",
+        b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+        b"RIFF" + struct.pack("<L", 4) + b"AVI " + b"\x00" * 4,
+    ],
+    ids=[
+        "stereo",
+        "8 bits",
+        "44100 a second",
+        "a format of 3",
+        "an extended header, PCM",
+        "an extended header, float",
+        "a data chunk of five bytes",
+        "a data size past the end",
+        "no frame in the data chunk",
+        "data before fmt",
+        "no data chunk",
+        "a fmt chunk of no size",
+        "a fmt chunk too short for its fields",
+        "empty bytes",
+        "a bare RIFF",
+        "text",
+        "a PNG",
+        "another form",
+    ],
+)
+def test_read_wav_refuses_what_breaks_the_contract(body):
+    with pytest.raises(BadWav):
+        read_wav(body)
+
+
+def test_a_chunk_after_the_data_chunk_is_not_read_and_changes_nothing():
+    frames = struct.pack("<2h", 1, -2)
+    body = wav_bytes(frames=frames, after=((b"LIST", b"\xff" * 37),))
+
+    assert list(read_wav(body)) == pytest.approx([1 / 32768, -2 / 32768])
+
+
+def test_badvav_is_raised_bare_with_no_text_of_what_was_refused():
+    with pytest.raises(BadWav) as raised:
+        read_wav(b"RIFF not really")
+
+    assert raised.value.args == ()
+
+
+def test_a_body_of_exactly_two_mebibytes_that_is_a_contract_wav_is_read():
+    frames = b"\x00\x01" * (1048554)  # 2097108 bytes, the header 44: exactly 2 MiB
+    body = wav_bytes(frames=frames)
+    assert len(body) == 2 * 1024 * 1024
+
+    samples = read_wav(body)
+
+    assert len(samples) == 1048554
