@@ -1,4 +1,4 @@
-"""The ingest settings: where the journal lives, the episode limits, the caps of a folder of files, and how often an episode is tried."""
+"""The ingest settings: where the journal lives, the episode limits, the caps of a folder of files, and how often an episode is tried. Media and speech come along as bases, since a run reads them."""
 
 import codecs
 from pathlib import Path
@@ -6,11 +6,12 @@ from pathlib import Path
 from pydantic import field_validator
 
 from memory_of_you.graph.settings import GraphSettings
+from memory_of_you.media.settings import MediaSettings
 
 JOURNAL_FILE_NAME = "ingest.db"
 
 
-class IngestSettings(GraphSettings):
+class IngestSettings(MediaSettings, GraphSettings):
     journal_path: Path | None = None  # default: data_dir / "ingest.db"
     episode_max_messages: int = 20
     episode_max_chars: int = 4000
