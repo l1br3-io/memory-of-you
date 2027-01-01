@@ -8,7 +8,10 @@
 // while the collector takes every block.
 
 import { encodeWav } from './wav'
-import workletUrl from './pcm-worklet.js?url'
+// The no-inline is the point: a collector small enough to inline arrives as
+// a data: address, and the page's script-src 'self' does not admit one. It
+// must be a file of this origin.
+import workletUrl from './pcm-worklet.js?url&no-inline'
 
 const SAMPLE_RATE = 16_000
 
