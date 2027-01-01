@@ -47,7 +47,12 @@ def request_line(id: int, text: str) -> bytes:
 
 
 def read_line(stream: BinaryIO) -> dict[str, Any]:
-    """One line and the object it holds; the stream's end before a line is `EOFError`, and anything that is not one JSON object is `ProtocolError`."""
+    """One line and the object it holds; the stream's end before a line is `EOFError`, and anything that is not one JSON object is `ProtocolError`.
+
+    The stream is read in pieces, so it is to be unbuffered or raw: a
+    buffered read would hold a short line until its chunk was full, and a
+    line past the cap would be held whole in memory before the check.
+    """
     buffer = bytearray()
     while True:
         chunk = stream.read(_CHUNK)
