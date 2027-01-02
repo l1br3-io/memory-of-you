@@ -20,6 +20,8 @@ from memory_of_you.api.errors import (
     ANSWER_TIMEOUT_MESSAGE,
     GRAPH_UNAVAILABLE_MESSAGE,
     INVALID_TICKET_MESSAGE,
+    TTS_FAILED_MESSAGE,
+    TTS_NOT_CONFIGURED_MESSAGE,
     UNSUPPORTED_MEDIA_TYPE_MESSAGE,
     VALIDATION_ERROR_MESSAGE,
     WAV_ONLY_MESSAGE,
@@ -44,6 +46,7 @@ from memory_of_you.api.schemas import (
     HealthResponse,
     ModelInfo,
     Refused,
+    SpeechRequest,
     TicketIssued,
     TokenGranted,
     TokenRequest,
@@ -54,6 +57,7 @@ from memory_of_you.api.schemas import (
     ollama_health,
     refused,
     speech_state,
+    tts_state,
 )
 from memory_of_you.api.settings import ANY_ADDRESS, ApiSettings
 from memory_of_you.api.tickets import TicketStore
@@ -75,6 +79,7 @@ from memory_of_you.ollama import OllamaStatus, check_ollama
 from memory_of_you.settings import AppSettings, ensure_data_dir
 from memory_of_you.speech import RecognizerFactory, SpeechError, Transcriber, whisper
 from memory_of_you.speech.audio import BadWav
+from memory_of_you.tts.synthesizer import Synthesizer, TtsError
 
 LOGGER = logging.getLogger(__name__)
 
@@ -199,6 +204,16 @@ def no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 
+def tts_error(error: TtsError) -> ApiError:
+    """A reading that cannot run or failed, as its own 503: the code of the failure and the fixed message that says the log has the why, and neither the cause nor anything of the text or the audio."""
+    message = (
+        TTS_NOT_CONFIGURED_MESSAGE
+        if error.code == "TTS_NOT_CONFIGURED"
+        else TTS_FAILED_MESSAGE
+    )
+    return ApiError(503, error.code, message)
+
+
 def create_app(
     settings: ApiSettings | None = None,
     *,
@@ -207,20 +222,25 @@ def create_app(
     check_ollama: Check = check_ollama,
     cloud: CloudCompleter | None = None,
     recognizer: RecognizerFactory = whisper,
+    synthesizer: Synthesizer | None = None,
 ) -> FastAPI:
-    """Build the app on `settings`, with the graph opener, the engine, the Ollama check, the cloud completer and the recognizer factory a caller brings or the real ones.
+    """Build the app on `settings`, with the graph opener, the engine, the Ollama check, the cloud completer, the recognizer factory and the synthesizer a caller brings or the real ones.
 
     The completer left out is the real one on the process's settings: off
     until its two settings and a key file are in place. Building it reads no
     key file and looks up no name. The transcriber is built here and loads
     nothing: its recognizer is built on the first transcription, in a
-    thread, from the three files the speech settings name.
+    thread, from the three files the speech settings name. The synthesizer
+    left out is the real one on the settings: it starts its worker on the
+    first reading, and nothing before it.
     """
     if settings is None:
         settings = ApiSettings()
     if cloud is None:
         cloud = CloudCompleter(CloudSettings(data_dir=settings.data_dir))
     transcriber = Transcriber(settings, make=recognizer)
+    if synthesizer is None:
+        synthesizer = Synthesizer(settings)
     running = _Running()
     # Read by the lifespan at start-up, after the app is built and the page
     # is looked for, at the end of this function.
@@ -247,6 +267,10 @@ def create_app(
         if settings.web_dist is not None and not page_served:
             LOGGER.warning('api.startup page=missing build="%s"', BUILD_COMMAND)
         stack = AsyncExitStack()
+        # Registered before the graph is opened, so the synthesizer's worker
+        # is ended whether the graph opened or not; the stack unwinds it
+        # after the graph's own close.
+        stack.push_async_callback(synthesizer.close)
         try:
             running.graph = await stack.enter_async_context(open_graph(settings))
         except GraphError as error:
@@ -309,6 +333,7 @@ def create_app(
             graph=graph,
             cloud=cloud_state(cloud.state()),
             speech=speech_state(transcriber.state()),
+            tts=tts_state(synthesizer.state()),
         )
 
     # The route counts the bytes it reads, so a body that declares no size, or
@@ -379,6 +404,35 @@ def create_app(
         except SpeechError as error:
             raise speech_error(error) from None
         return Transcribed(text=text)
+
+    # The route that reads an answer aloud. The text is bounded by the
+    # handler, the one place that knows the setting, and cannot be encoded
+    # is refused there too: the worker speaks one protocol line, and a lone
+    # surrogate has no bytes to speak. Its failures are mapped, and nothing
+    # of the text or the audio is ever logged.
+    @api.post("/speech", max_body_size=settings.max_body_bytes)
+    async def speech(
+        request: SpeechRequest, _media_type: None = Depends(json_only)
+    ) -> Response:
+        """Synthesize the answer's text on this machine and hand the WAV back."""
+        text = request.text
+        if len(text) > settings.tts_max_chars:
+            raise ApiError(422, "VALIDATION_ERROR", VALIDATION_ERROR_MESSAGE)
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ApiError(422, "VALIDATION_ERROR", VALIDATION_ERROR_MESSAGE) from None
+        try:
+            audio = await synthesizer.synthesize(text)
+        except TtsError as error:
+            raise tts_error(error) from None
+        # The audio is not a model for the framework to serialize, so the
+        # answer is built here, not stored like every route's answer.
+        return Response(
+            content=audio,
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store"},
+        )
 
     app.include_router(api)
     page_served = mount_built_page(app, settings.web_dist)

@@ -16,7 +16,9 @@ import type {
   OllamaState,
   RefusalReason,
   SpeechHealth,
+  SpeechResult,
   SpeechState,
+  TtsState,
   TranscribeResult,
 } from './types'
 
@@ -137,6 +139,15 @@ function speechHealth(value: unknown): SpeechHealth | null {
   return { state, language }
 }
 
+// The reading as health reports it: set up or not, said by the state alone.
+function ttsHealth(value: unknown): { state: TtsState } | null {
+  if (!isRecord(value)) return null
+  const { state } = value
+  if (!isOneOf<TtsState>(state, ['OFF', 'NOT_READY', 'READY', 'FAILED'])) return null
+  if (Object.keys(value).length !== 1) return null
+  return { state }
+}
+
 function answerReply(body: unknown): AnswerReply | ApiError | null {
   if (!isRecord(body)) return null
   const { error, status, model, answer, refusal } = body
@@ -171,12 +182,19 @@ function healthReply(body: unknown): HealthReply | null {
   const cloud = cloudHealth(body.cloud)
   if (cloud === null) return null
   // A reply of an older server carries no speech, which is read as none; one
-  // that carries a speech the page does not know cannot be read at all.
+  // that carries a speech the page does not know cannot be read at all. The
+  // reading is the same: none is no button, and a shape unknown is no reply.
   let speech: SpeechHealth | undefined
   if (body.speech !== undefined) {
     const checked = speechHealth(body.speech)
     if (checked === null) return null
     speech = checked
+  }
+  let tts: { state: TtsState } | undefined
+  if (body.tts !== undefined) {
+    const checked = ttsHealth(body.tts)
+    if (checked === null) return null
+    tts = checked
   }
   const { status, version } = body
   const { state, missingModels } = body.ollama
@@ -194,6 +212,7 @@ function healthReply(body: unknown): HealthReply | null {
     graph: { state: graphState, storageForm },
     cloud,
     speech,
+    tts,
   }
 }
 
@@ -238,4 +257,54 @@ export async function checkHealth(): Promise<HealthResult> {
   if (!('body' in reply)) return reply
   const health = healthReply(reply.body)
   return health === null ? UNREADABLE : { kind: 'health', health }
+}
+
+// An answer's text goes to the route that reads it aloud, and comes back as
+// the audio the page holds in memory: one Blob, made from the reply's bytes,
+// the caller's to drop once the playback is over. It is the page's own
+// request, because the one the page shares reads JSON and gives no bytes
+// away. The caller's signal is its press: letting go is a value, and the
+// wait stops with it. A reply that says UNAUTHORIZED has shown the stored
+// token worth nothing, and the page stops holding it, as on every call.
+export async function postSpeech(text: string, signal: AbortSignal): Promise<SpeechResult> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS)
+  const onAbort = () => controller.abort()
+  signal.addEventListener('abort', onAbort)
+  const cancelled = (): SpeechResult => (signal.aborted ? { kind: 'cancelled' } : UNREADABLE)
+  try {
+    const response = await fetch('/api/speech', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authorization() },
+      body: JSON.stringify({ text }),
+      signal: controller.signal,
+    })
+    const type = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+    if (response.status === 200) {
+      if (type !== 'audio/wav') return UNREADABLE
+      const blob = await response.blob()
+      return { kind: 'audio', blob }
+    }
+    let body: unknown
+    try {
+      body = await response.json()
+    } catch {
+      return cancelled()
+    }
+    const refusal = unauthorized(body)
+    if (refusal !== null) {
+      dropToken()
+      return refusal
+    }
+    if (isRecord(body) && isRecord(body.error) && isText(body.error.code) && isText(body.error.message)) {
+      return { kind: 'error', code: body.error.code, message: body.error.message }
+    }
+    return UNREADABLE
+  } catch {
+    if (signal.aborted) return { kind: 'cancelled' }
+    return controller.signal.aborted ? { kind: 'timeout' } : { kind: 'network' }
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    clearTimeout(timer)
+  }
 }

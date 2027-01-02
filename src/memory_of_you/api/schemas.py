@@ -12,6 +12,7 @@ from memory_of_you.graph.cloud import CloudHealth
 from memory_of_you.ingest import KNOWN, label_of
 from memory_of_you.ollama import OllamaStatus
 from memory_of_you.speech import SpeechHealth, SpeechState
+from memory_of_you.tts.settings import TtsHealth, TtsState
 
 
 class Wire(BaseModel):
@@ -43,6 +44,22 @@ class TokenRequest(BaseModel):
     """A ticket as it arrives to be traded: as it was issued, checked here for its length alone."""
 
     ticket: str = Field(min_length=1, max_length=256)
+
+
+class SpeechRequest(BaseModel):
+    """A text to read aloud, as it arrives. It is trimmed and checked here, before the synthesizer is called.
+
+    The model carries no length bound on this machine's scale: the handler
+    checks the setting's own limit, being the one place that knows it.
+    """
+
+    text: str = Field(min_length=1)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def trimmed(cls, text: object) -> object:
+        """Trim first, so that the length measured is the text's and not the blank around it."""
+        return text.strip() if isinstance(text, str) else text
 
 
 class ErrorBody(Wire):
@@ -169,6 +186,12 @@ class SpeechReport(Wire):
     language: str | None  # None while the model detects
 
 
+class TtsStateBody(Wire):
+    """The reading as health reports it: set up or not. No path is named."""
+
+    state: TtsState
+
+
 class HealthResponse(Wire):
     status: Literal["OK", "DEGRADED"]
     version: str
@@ -176,6 +199,7 @@ class HealthResponse(Wire):
     graph: GraphState
     cloud: CloudState  # reported, and never part of what decides `status`
     speech: SpeechReport  # reported, and never part of what decides `status`
+    tts: TtsStateBody  # reported, and never part of what decides `status`
 
 
 class Transcribed(Wire):
@@ -217,3 +241,8 @@ def cloud_state(health: CloudHealth) -> CloudState:
 def speech_state(health: SpeechHealth) -> SpeechReport:
     """The wire form of the speech health: the state and the language, and never a path."""
     return SpeechReport(state=health.state, language=health.language)
+
+
+def tts_state(health: TtsHealth) -> TtsStateBody:
+    """The wire form of the reading's health: the state, and never a path."""
+    return TtsStateBody(state=health.state)

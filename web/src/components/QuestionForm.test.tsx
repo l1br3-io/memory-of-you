@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import type { ReadyCloud } from '../types'
+import type { Capture, Recorder } from '../speech/dictation'
 import { QuestionForm } from './QuestionForm'
 
 const LABEL = 'Your question'
@@ -8,10 +9,52 @@ const CLOUD: ReadyCloud = { model: 'cloud-model', host: 'cloud.example' }
 const CLOUD_LABEL = 'Answer with the cloud model (cloud-model at cloud.example)'
 const CLOUD_LINE =
   'The question and the matching messages go to that address. Leave it unchecked and nothing leaves this machine.'
+const TRANSCRIBED = { text: 'a spoken question' }
+// A recording with a frame in it, and the header and nothing else.
+const A_WAV = new Blob([new Uint8Array(46)], { type: 'audio/wav' })
 
-function setup(asking = false, cloud: ReadyCloud | null = null) {
+class FakeRecorder implements Recorder {
+  stopped = 0
+  private readonly recording: Blob
+
+  constructor(recording: Blob) {
+    this.recording = recording
+  }
+
+  stop(): Promise<Blob> {
+    this.stopped += 1
+    return Promise.resolve(this.recording)
+  }
+}
+
+function fakeCapture(recording: Blob = A_WAV): { capture: Capture; recorder: FakeRecorder } {
+  const recorder = new FakeRecorder(recording)
+  return { capture: vi.fn(() => Promise.resolve(recorder)), recorder }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function setup(
+  asking = false,
+  cloud: ReadyCloud | null = null,
+  speechReady = false,
+  capture?: Capture,
+) {
   const onSubmit = vi.fn()
-  const rendered = render(<QuestionForm asking={asking} cloud={cloud} onSubmit={onSubmit} />)
+  const rendered = render(
+    <QuestionForm
+      asking={asking}
+      cloud={cloud}
+      speechReady={speechReady}
+      onSubmit={onSubmit}
+      capture={capture}
+    />,
+  )
   const field = screen.getByRole<HTMLInputElement>('textbox', { name: LABEL })
   if (!field.form) throw new Error('the field is not inside a form')
   return {
@@ -21,6 +64,12 @@ function setup(asking = false, cloud: ReadyCloud | null = null) {
     button: screen.getByRole<HTMLButtonElement>('button', { name: 'Ask' }),
     ...rendered,
   }
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve()
+  })
 }
 
 function box(): HTMLInputElement | null {
@@ -167,6 +216,131 @@ test('the box cannot be changed while the page waits for an answer', () => {
   expect(onSubmit).not.toHaveBeenCalled()
 })
 
+// ---- The microphone ----
+
+
+test('there is no microphone button unless speech is ready', () => {
+  setup(false, null, false)
+
+  expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+})
+
+test('with speech ready the button is there, named Dictate, and enabled', () => {
+  setup(false, null, true)
+
+  expect(screen.getByRole('button', { name: 'Dictate' })).toBeEnabled()
+})
+
+test('the field and the Ask button are disabled from the press, while the prompt is open', () => {
+  let release: (recorder: Recorder) => void = () => {}
+  const capture: Capture = () =>
+    new Promise<Recorder>((resolve) => {
+      release = resolve
+    })
+  const { field, button } = setup(false, null, true, capture)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled()
+  expect(field).toBeDisabled()
+  expect(button).toBeDisabled()
+
+  act(() => {
+    release(new FakeRecorder(A_WAV))
+  })
+})
+
+test('a press while the prompt is open brings the form back, named Dictate again', () => {
+  // A prompt that is never answered: nothing settles, and the press is what
+  // the test reads.
+  const capture: Capture = () => new Promise<Recorder>(() => {})
+  const { field, button } = setup(false, null, true, capture)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+  expect(screen.getByRole('button', { name: 'Dictate' })).toBeEnabled()
+  expect(field).toBeEnabled()
+  expect(button).toBeEnabled()
+})
+
+test('the second press stops the recording, the transcription runs, and the text lands in the field without a question being asked', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => jsonResponse(TRANSCRIBED)),
+  )
+  const { capture, recorder } = fakeCapture()
+  const { field, button, onSubmit } = setup(false, null, true, capture)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: 'Stop dictating' }))
+
+  expect(recorder.stopped).toBe(1)
+  expect(field).toBeDisabled()
+  expect(button).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Dictate' })).toBeDisabled()
+
+  await settle()
+
+  expect(field).toBeEnabled()
+  expect(field).toHaveValue(TRANSCRIBED.text)
+  expect(button).toBeEnabled()
+  expect(screen.getByRole('button', { name: 'Dictate' })).toBeEnabled()
+  expect(onSubmit).not.toHaveBeenCalled()
+  expect(field).toHaveFocus()
+
+  vi.unstubAllGlobals()
+})
+
+test('a transcript that carries markup lands in the field as those characters', async () => {
+  const spoken = '<good morning> <script>alert(1)</script>'
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => jsonResponse({ text: spoken })),
+  )
+  const { capture } = fakeCapture()
+  const { field: theField } = setup(false, null, true, capture)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+  await settle()
+  fireEvent.click(screen.getByRole('button', { name: 'Stop dictating' }))
+  await settle()
+
+  expect(theField).toHaveValue(spoken)
+
+  vi.unstubAllGlobals()
+})
+
+test('a refusal to speak is said in words under the field, tied to it, and goes at the next change', async () => {
+  const capture: Capture = () => Promise.reject('denied')
+  const { field } = setup(false, null, true, capture)
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'Dictate' }))
+  })
+  await settle()
+
+  const alert = screen.getByRole('alert')
+  expect(alert).toHaveTextContent('The browser did not allow the microphone. Allow it for this page and try again.')
+  const describedBy = field.getAttribute('aria-describedby') ?? ''
+  expect(describedBy.split(' ')).toContain(alert.id)
+
+  fireEvent.change(field, { target: { value: 'typed instead' } })
+
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+  await settle()
+})
+
+test('the microphone button cannot be pressed while the page asks', () => {
+  const { capture } = fakeCapture()
+  const { field } = setup(true, null, true, capture)
+
+  expect(screen.getByRole('button', { name: 'Dictate' })).toBeDisabled()
+  expect(field).toBeDisabled()
+})
+
 test('a box taken away, by a later read of health, sends no tick', () => {
   const { onSubmit, field, button, rerender } = setup(false, CLOUD)
   fireEvent.change(field, { target: { value: 'When did Anna move to Lisbon?' } })
@@ -174,14 +348,14 @@ test('a box taken away, by a later read of health, sends no tick', () => {
   if (tick === null) throw new Error('the box is not on the page')
   fireEvent.click(tick)
 
-  rerender(<QuestionForm asking={false} cloud={null} onSubmit={onSubmit} />)
+  rerender(<QuestionForm asking={false} cloud={null} speechReady={false} onSubmit={onSubmit} />)
 
   expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
   fireEvent.click(button)
   expect(onSubmit).toHaveBeenCalledExactlyOnceWith('When did Anna move to Lisbon?', false)
 
   // Back again, the box is as at a load: unchecked.
-  rerender(<QuestionForm asking={false} cloud={CLOUD} onSubmit={onSubmit} />)
+  rerender(<QuestionForm asking={false} cloud={CLOUD} speechReady={false} onSubmit={onSubmit} />)
   const back = box()
   if (back === null) throw new Error('the box is not back on the page')
   expect(back).not.toBeChecked()

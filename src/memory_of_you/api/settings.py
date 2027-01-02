@@ -1,7 +1,8 @@
 """The api settings: where the built page is, how long health waits for Ollama, which hostnames may call, which host the recipe was told, and how large a request body may be.
 
-`ApiSettings` takes `SpeechSettings` as a second base, so the settings a
-transcription needs are read beside the ones a question needs.
+`ApiSettings` takes `TtsSettings` as a first base, where the speech module
+gave it `SpeechSettings` as a second, so the settings a transcription and a
+reading need are read beside the ones a question needs.
 """
 
 from pathlib import Path
@@ -10,6 +11,7 @@ from pydantic import Field, field_validator
 
 from memory_of_you.ask.settings import AskSettings
 from memory_of_you.speech.settings import SpeechSettings
+from memory_of_you.tts.settings import TtsSettings
 
 # The bind that lets the owner's other devices in, and the four hosts `just
 # serve` admits.
@@ -17,7 +19,7 @@ ANY_ADDRESS = "0.0.0.0"
 SERVE_HOSTS = ("127.0.0.1", "localhost", "::1", ANY_ADDRESS)
 
 
-class ApiSettings(SpeechSettings, AskSettings):
+class ApiSettings(TtsSettings, SpeechSettings, AskSettings):
     web_dist: Path | None = Path("web/dist")  # None serves no page
     health_timeout_seconds: float = 2.0
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")

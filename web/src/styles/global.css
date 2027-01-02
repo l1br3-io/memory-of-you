@@ -269,3 +269,69 @@ h2 {
   background-color: var(--color-warning-bg);
   border-color: var(--color-warning);
 }
+
+/* The row of the form's actions: Ask, and the microphone beside it when
+   speech is ready. */
+.question-actions {
+  grid-column: 2;
+  display: flex;
+  gap: var(--space-8);
+}
+
+/* The microphone: a square of the surface colour, its icon drawn in the
+   current colour, and its disabled state as every button's. */
+.question-form button.microphone-button {
+  padding: var(--space-8);
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  border: var(--border-width) solid var(--color-border);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.question-form button.microphone-button svg {
+  display: block;
+  width: var(--space-24);
+  height: var(--space-24);
+  fill: currentColor;
+}
+
+.question-form button.microphone-button:disabled {
+  color: var(--color-text-muted);
+  background-color: var(--color-page);
+  border-color: var(--color-border);
+  cursor: not-allowed;
+}
+
+/* The reading aloud: the press beside the answer's text, and its one
+   sentence, said where the press can be found again. */
+.read-aloud {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+}
+
+.read-aloud-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  font-size: var(--text-14);
+  color: var(--color-text);
+  background-color: var(--color-page);
+  border: var(--border-width) solid var(--color-text-muted);
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.read-aloud-button:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.read-aloud-problem {
+  margin: 0;
+  font-size: var(--text-14);
+  color: var(--color-text-muted);
+}

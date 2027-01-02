@@ -22,6 +22,7 @@ import {
   LOCAL,
   QUESTION,
   REFUSALS,
+  SPEECH_READY,
   TOKEN,
   TOKEN_GRANTED,
   UNAUTHORIZED,
@@ -31,6 +32,7 @@ import {
   refused,
   stubFetch,
 } from './testing/server'
+import type { Capture, Recorder } from './speech/dictation'
 
 const THREE_SOURCES = {
   status: 'ANSWERED',
@@ -533,7 +535,108 @@ describe('the reply', () => {
     expect(await screen.findByText('The second answer.')).toBeVisible()
   })
 
-  test('a slow reply to an older question is ignored once a newer one was asked', async () => {
+  // ---- Dictation ----
+
+
+class FakeRecorder implements Recorder {
+  stopped = 0
+  private readonly recording: Blob
+
+  constructor(recording: Blob) {
+    this.recording = recording
+  }
+
+  stop(): Promise<Blob> {
+    this.stopped += 1
+    return Promise.resolve(this.recording)
+  }
+}
+
+function fakeCapture(): { capture: Capture; recorder: FakeRecorder } {
+  const recorder = new FakeRecorder(new Blob([new Uint8Array(46)], { type: 'audio/wav' }))
+  return { capture: vi.fn(() => Promise.resolve(recorder)), recorder }
+}
+
+describe('the microphone on the page', () => {
+  test('speech READY puts the button on the page', async () => {
+    stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'a draft' }),
+    )
+    render(<App />)
+
+    expect(await screen.findByRole('button', { name: 'Dictate' })).toBeEnabled()
+  })
+
+  test('the button is not on the page while health says OFF', async () => {
+    const fetchMock = stubFetch(apiFor(() => jsonResponse({ text: 'a draft' })))
+    render(<App />)
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('the button is not on the page when the reply carries no speech, as an older server does not', async () => {
+    const older = { ...HEALTH_OK }
+    delete (older as Record<string, unknown>).speech
+    const fetchMock = stubFetch((path) => jsonResponse(path === '/api/health' ? older : { text: 'a draft' }))
+    render(<App />)
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('a health check that cannot reach the backend keeps the button off', async () => {
+    stubFetch((path) =>
+      path === '/api/health' ? Promise.reject(new TypeError('Failed to fetch')) : jsonResponse({ text: 'a draft' }),
+    )
+    render(<App />)
+
+    expect(await screen.findByRole('alert')).toBeVisible()
+
+    expect(screen.queryByRole('button', { name: 'Dictate' })).not.toBeInTheDocument()
+  })
+
+  test('a press dictates, a second stops it, and the draft lands in the field with no question asked', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'a spoken question' }),
+    )
+    const { capture, recorder } = fakeCapture()
+    render(<App capture={capture} />)
+
+    const button = await screen.findByRole('button', { name: 'Dictate' })
+    fireEvent.click(button)
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled()
+
+    await act(async () => {})
+    fireEvent.click(screen.getByRole('button', { name: 'Stop dictating' }))
+
+    const field = screen.getByRole('textbox', { name: LABEL })
+    await waitFor(() => expect(field).toHaveValue('a spoken question'))
+    expect(field).toHaveFocus()
+    expect(recorder.stopped).toBe(1)
+    const asks = fetchMock.mock.calls.filter(([path]) => path === '/api/answers')
+    expect(asks).toEqual([])
+  })
+
+  test('a press in a browser that has no microphone is said in words, and sends nothing', async () => {
+    const fetchMock = stubFetch((path) =>
+      jsonResponse(path === '/api/health' ? { ...HEALTH_OK, speech: SPEECH_READY } : { text: 'never' }),
+    )
+    render(<App />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Dictate' }))
+
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(
+      'This page cannot reach a microphone over plain HTTP. Open it through localhost or HTTPS.',
+    )
+    expect(fetchMock.mock.calls.filter(([path]) => path === '/api/transcriptions')).toEqual([])
+  })
+})
+
+test('a slow reply to an older question is ignored once a newer one was asked', async () => {
     const first = deferred<Response>()
     const second = deferred<Response>()
     let asks = 0
@@ -558,5 +661,134 @@ describe('the reply', () => {
 
     expect(screen.queryByText('The first answer.')).not.toBeInTheDocument()
     expect(screen.getByText('The second answer.')).toBeVisible()
+  })
+})
+
+// The reading aloud: the button shows beside an answer when health said the
+// reading's files are there, a press reads the answer's text as it is
+// shown, and a reply of UNAUTHORIZED locks the page as any other does. The
+// environment cannot play, so a press is proven as far as the ask to play.
+describe('reading an answer aloud', () => {
+  const HEALTH_TTS = (state: string) => ({
+    ...HEALTH_OK,
+    speech: { state: 'OFF', language: null },
+    tts: { state },
+  })
+
+  function renderPage() {
+    render(<App />)
+  }
+
+  test.each(['READY', 'FAILED'] as const)(
+    'health saying the reading is %s shows the button beside the answer',
+    async (state) => {
+      stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS(state))
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+      expect(screen.getByRole('button', { name: 'Read aloud' })).toBeInTheDocument()
+    },
+  )
+
+  test.each(['OFF', 'NOT_READY'] as const)(
+    'health saying the reading is %s leaves the button out',
+    async (state) => {
+      stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS(state))
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+      expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull()
+    },
+  )
+
+  test('a health reply without tts, as an older server sends, leaves the button out', async () => {
+    stubFetch((path) =>
+      path === '/api/health'
+        ? jsonResponse(HEALTH_OK)
+        : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+    )
+    renderPage()
+    ask()
+    await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+    expect(screen.queryByRole('button', { name: 'Read aloud' })).toBeNull()
+  })
+
+  test('a press sends the answer text as it is shown, and asks to play it', async () => {
+    const urlMade: string[] = []
+    const madeUrl = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const madeRevoke = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: (blob: Blob) => {
+        urlMade.push(String(blob.size))
+        return 'blob:test-1'
+      },
+      configurable: true,
+    })
+    Object.defineProperty(URL, 'revokeObjectURL', { value: () => {}, configurable: true })
+
+    try {
+      // The audio reply is an object of the test's own: the environment's
+      // own Response cannot hand its bytes over as a Blob this test can hold.
+      const audioReply = {
+        status: 200,
+        headers: { get: (name: string) => (name === 'content-type' ? 'audio/wav' : null) },
+        blob: () => Promise.resolve(new Blob([new Uint8Array([1, 0, 2, 0, 3, 0, 4, 0])])),
+      } as unknown as Response
+      const fetchMock = stubFetch((path) =>
+        path === '/api/health'
+          ? jsonResponse(HEALTH_TTS('READY'))
+          : path === '/api/speech'
+            ? audioReply
+            : jsonResponse(answered('Anna moved\nto Lisbon.')),
+      )
+      renderPage()
+      ask()
+      await screen.findByText('Anna moved to Lisbon.')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
+
+      const speechCall = fetchMock.mock.calls.find(([path]) => path === '/api/speech')
+      expect(speechCall).toBeDefined()
+      expect(JSON.parse(speechCall?.[1]?.body as string)).toEqual({
+        text: 'Anna moved\nto Lisbon.',
+      })
+      await act(async () => {
+        await Promise.resolve() // the reply's bytes become the Blob the page holds
+      })
+      expect(urlMade).toEqual(['8']) // one Blob of the reply's bytes
+    } finally {
+      if (madeUrl !== undefined) Object.defineProperty(URL, 'createObjectURL', madeUrl)
+      if (madeRevoke !== undefined) Object.defineProperty(URL, 'revokeObjectURL', madeRevoke)
+    }
+  })
+
+  test('a reading that answers UNAUTHORIZED locks the page, and the token is gone', async () => {
+    stubFetch((path) =>
+      path === '/api/health'
+        ? jsonResponse(HEALTH_TTS('READY'))
+        : path === '/api/speech'
+          ? jsonResponse(UNAUTHORIZED, 401)
+          : jsonResponse(answered('Anna moved to Lisbon in March 2024.')),
+    )
+    renderPage()
+    ask()
+    await screen.findByText('Anna moved to Lisbon in March 2024.')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Read aloud' }))
+    await screen.findByText(LOCKED)
+
+    expect(sessionStorage.getItem(TOKEN)).toBeNull()
+    expect(screen.queryByText('Anna moved to Lisbon in March 2024.')).toBeNull()
   })
 })

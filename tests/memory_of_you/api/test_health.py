@@ -26,6 +26,7 @@ from tests.memory_of_you.fakes.cloud import (
     FakeCompleter,
     make_key,
 )
+from tests.memory_of_you.fakes.tts import FakeSynthesizer
 
 BOTH_MODELS = ["deepseek-r1:7b", "nomic-embed-text"]
 APP_LOGGER = "memory_of_you.api.app"
@@ -33,6 +34,8 @@ APP_LOGGER = "memory_of_you.api.app"
 CLOUD_OFF = {"state": "OFF", "model": None, "host": None, "missing": []}
 # What health says of speech on a server with no model setting.
 SPEECH_OFF = {"state": "OFF", "language": None}
+# What health says of the reading on a server with no voice setting.
+TTS_OFF = {"state": "OFF"}
 
 
 def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
@@ -47,6 +50,7 @@ def test_health_is_ok_when_ollama_answers_and_the_graph_is_open(api):
         "graph": {"state": "READY", "storageForm": "file"},
         "cloud": CLOUD_OFF,
         "speech": SPEECH_OFF,
+        "tts": TTS_OFF,
     }
 
 
@@ -88,6 +92,7 @@ def test_health_is_degraded_and_names_every_model_when_ollama_does_not_answer(
         "graph": {"state": "READY", "storageForm": "file"},
         "cloud": CLOUD_OFF,
         "speech": SPEECH_OFF,
+        "tts": TTS_OFF,
     }
 
 
@@ -121,6 +126,7 @@ def test_health_is_degraded_when_the_graph_failed_to_open_and_the_server_starts(
         "graph": {"state": "UNAVAILABLE", "storageForm": None},
         "cloud": CLOUD_OFF,
         "speech": SPEECH_OFF,
+        "tts": TTS_OFF,
     }
 
 
@@ -205,6 +211,14 @@ def test_the_api_settings_default_to_the_contract():
     assert settings.speech_language == ""
     assert settings.speech_threads == 4
     assert settings.speech_max_bytes == 2 * 1024 * 1024
+    assert settings.tts_model is None
+    assert settings.tts_tokens is None
+    assert settings.tts_lexicon is None
+    assert settings.tts_rule_fsts is None
+    assert settings.tts_speaker == 0
+    assert settings.tts_threads == 4
+    assert settings.tts_max_chars == 1000
+    assert settings.tts_timeout_seconds == 60.0
 
 
 def test_the_speech_settings_come_from_their_environment_variables(monkeypatch):
@@ -346,6 +360,7 @@ def test_just_serve_imports_an_app_built_by_the_factory():
         "/api/tickets",
         "/api/token",
         "/api/transcriptions",
+        "/api/speech",
     ]
 
 
@@ -515,3 +530,27 @@ def test_start_up_says_nothing_of_a_cloud_that_is_ready_or_off(api, caplog):
         pass
 
     assert [line for line in app_lines(caplog) if "cloud" in line] == []
+
+
+# ---- The synthesizer at the end ----
+
+
+def test_when_the_app_stops_the_synthesizer_is_closed_with_the_graph_open(api):
+    api.synthesizer = FakeSynthesizer()
+
+    with api.serving() as client:
+        client.get("/api/health")
+
+    assert api.synthesizer.closes == 1
+    assert api.events == ["prepare", "data_dir", "token", "open", "close"]
+
+
+def test_when_the_graph_failed_the_synthesizer_is_still_closed(api):
+    api.opener.failing = True
+    api.synthesizer = FakeSynthesizer()
+
+    with api.serving() as client:
+        client.get("/api/health")
+
+    assert api.synthesizer.closes == 1
+    assert api.events == ["prepare", "data_dir", "token"]
