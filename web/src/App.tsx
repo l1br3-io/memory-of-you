@@ -1,21 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { checkHealth, postQuestion } from './api'
+import { postQuestion } from './api'
 import { AnswerView } from './components/AnswerView'
 import { LockedView } from './components/LockedView'
 import { QuestionForm } from './components/QuestionForm'
 import { RefusalView } from './components/RefusalView'
-import { StatusBanner, type Status } from './components/StatusBanner'
-import { openSession, sessionAtLoad, type Session } from './session'
+import { StatusBanner } from './components/StatusBanner'
+import { useHealth } from './health'
+import { openSession, sessionAtLoad, unauthorized, type Session } from './session'
 import type { Capture } from './speech/dictation'
-import type {
-  AnswerBody,
-  AskResult,
-  Failure,
-  HealthResult,
-  ModelInfo,
-  ReadyCloud,
-  Refusal,
-} from './types'
+import type { AnswerBody, AskResult, Failure, ModelInfo, Refusal } from './types'
 
 // The server takes 1 to 500 characters, after trimming. The form holds to it;
 // this stands behind it for a value that arrives another way.
@@ -45,26 +38,6 @@ function screenOf(result: AskResult, host: string | null): Screen {
   }
 }
 
-// A reply that says UNAUTHORIZED has shown the page's token worth nothing:
-// api.ts has dropped the stored one, and the page locks.
-function unauthorized(result: AskResult | HealthResult): boolean {
-  return result.kind === 'error' && result.code === 'UNAUTHORIZED'
-}
-
-// The banner of the dependencies: nothing when they are ready.
-function bannerOf(result: HealthResult): Status | null {
-  if (result.kind !== 'health') return { kind: 'failed', failure: result }
-  return result.health.status === 'DEGRADED' ? { kind: 'degraded', health: result.health } : null
-}
-
-// The cloud a tick can have, from a read of health: ready, or nothing. A read
-// that failed says nothing, and then there is no box.
-function cloudOf(result: HealthResult): ReadyCloud | null {
-  if (result.kind !== 'health') return null
-  const { cloud } = result.health
-  return cloud.state === 'READY' ? { model: cloud.model, host: cloud.host } : null
-}
-
 // The capture of the form's dictation: the browser's own, or a fake of the tests.
 interface AppProps {
   capture?: Capture
@@ -75,14 +48,6 @@ export default function App({ capture }: AppProps) {
   // address the page is opening; with a token in the tab, it is open.
   const [access, setAccess] = useState<Access>(sessionAtLoad)
   const [screen, setScreen] = useState<Screen>({ state: 'idle' })
-  const [banner, setBanner] = useState<Status | null>(null)
-  // The cloud as the last read of health said it: ready, and then the form
-  // shows its box, or nothing. Known only once the page is open.
-  const [cloud, setCloud] = useState<ReadyCloud | null>(null)
-  // Speech as the last read of health said it: true only for READY.
-  const [speechReady, setSpeechReady] = useState(false)
-  // Whether the answer can be read aloud, from the same read of health.
-  const [ttsReady, setTtsReady] = useState(false)
   // Each submission takes a number. A reply is shown only while its number is
   // the latest, so a slow reply to an older question is ignored.
   const latest = useRef(0)
@@ -103,32 +68,10 @@ export default function App({ capture }: AppProps) {
     void opening.current.then((session) => setAccess(session.state))
   }, [access])
 
-  // A read of the dependencies, and what it does to the page: UNAUTHORIZED
-  // locks it, and otherwise the banner is the reply's and so is the cloud's
-  // box, there when the reply says the cloud is ready and not otherwise.
-  function readHealth() {
-    void checkHealth().then((health) => {
-      if (unauthorized(health)) setAccess('locked')
-      else {
-        setBanner(bannerOf(health))
-        setCloud(cloudOf(health))
-        setSpeechReady(health.kind === 'health' && health.health.speech?.state === 'READY')
-        // The reading: its files are there, or they were and the last run
-        // failed, whose next press tries again; anything else leaves it out.
-        setTtsReady(
-          health.kind === 'health' &&
-            (health.health.tts?.state === 'READY' || health.health.tts?.state === 'FAILED'),
-        )
-      }
-    })
-  }
-
-  // The dependencies are read once the page is open, and again on Retry: what
-  // is down is named in a banner above the form, nothing is shown when all is
-  // ready.
-  useEffect(() => {
-    if (access === 'open') readHealth()
-  }, [access])
+  // The dependencies, read once the page is open and again on Retry: what is
+  // down is named in a banner above the form, nothing is shown when all is
+  // ready, and a read that says UNAUTHORIZED locks the page.
+  const health = useHealth({ open: access === 'open', onUnauthorized: () => setAccess('locked') })
 
   async function ask(value: string, useCloud: boolean) {
     const question = value.trim()
@@ -140,7 +83,7 @@ export default function App({ capture }: AppProps) {
 
     // The cloud's host as the page knew it when the question was asked: an
     // answer by the cloud ends by naming where it came from.
-    const host = cloud?.host ?? null
+    const host = health.cloud?.host ?? null
     const reply = await postQuestion(question, useCloud)
     if (number !== latest.current) return
     if (unauthorized(reply)) {
@@ -166,11 +109,11 @@ export default function App({ capture }: AppProps) {
       {access === 'locked' && <LockedView />}
       {access === 'open' && (
         <>
-          <StatusBanner status={banner} onRetry={readHealth} />
+          <StatusBanner status={health.banner} onRetry={health.read} />
           <QuestionForm
             asking={asking}
-            cloud={cloud}
-            speechReady={speechReady}
+            cloud={health.cloud}
+            speechReady={health.speechReady}
             capture={capture}
             onSubmit={(question, useCloud) => {
               void ask(question, useCloud)
@@ -190,7 +133,7 @@ export default function App({ capture }: AppProps) {
                 answer={screen.answer}
                 model={screen.model}
                 host={screen.host}
-                ttsReady={ttsReady}
+                ttsReady={health.ttsReady}
                 onUnauthorized={() => setAccess('locked')}
               />
             )}

@@ -1,7 +1,7 @@
 // The page's session over each shape of the address and of the server's answer,
 // and the premises it stands on in this build's jsdom.
 import { checkHealth, postQuestion } from './api'
-import { TOKEN_KEY, authorization, openSession, sessionAtLoad } from './session'
+import { TOKEN_KEY, authorization, openSession, sessionAtLoad, unauthorized } from './session'
 
 const TICKET = 'a-ticket-just-open-asked-for_7f3a'
 const TOKEN = 'the-caller-token-5d1e-as-a-trade-hands-it'
@@ -334,5 +334,35 @@ describe('the console', () => {
 
     expect(requests()).toHaveLength(2)
     expect(recorded.written()).not.toContain(TOKEN)
+  })
+})
+
+describe('a reply that says UNAUTHORIZED', () => {
+  test('is an error of that code, from a read of health or from a question, and nothing else is', () => {
+    expect(unauthorized({ kind: 'error', code: 'UNAUTHORIZED', message: '' })).toBe(true)
+    expect(unauthorized({ kind: 'error', code: 'INTERNAL', message: '' })).toBe(false)
+    expect(unauthorized({ kind: 'network' })).toBe(false)
+    expect(unauthorized({ kind: 'timeout' })).toBe(false)
+    expect(unauthorized({ kind: 'unreadable' })).toBe(false)
+    expect(unauthorized({ kind: 'refused', refusal: { reason: 'NOT_IN_HISTORY', text: '' } })).toBe(false)
+    expect(
+      unauthorized({
+        kind: 'answered',
+        model: { kind: 'local', name: 'a-model' },
+        answer: { text: 'A text.', citations: [] },
+      }),
+    ).toBe(false)
+    expect(
+      unauthorized({
+        kind: 'health',
+        health: {
+          status: 'OK',
+          version: '0.1.0',
+          ollama: { state: 'REACHABLE', missingModels: [] },
+          graph: { state: 'READY', storageForm: 'file' },
+          cloud: { state: 'OFF', model: null, host: null, missing: [] },
+        },
+      }),
+    ).toBe(false)
   })
 })
